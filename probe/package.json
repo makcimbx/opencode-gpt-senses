@@ -1,0 +1,6 @@
+{
+  "name": "opencode-gpt-senses-probe",
+  "private": true,
+  "type": "module",
+  "exports": "./plugin.js"
+}

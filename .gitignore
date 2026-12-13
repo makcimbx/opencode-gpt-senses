@@ -1,0 +1,6 @@
+.opencode/
+node_modules/
+*.tgz
+.env
+.env.*
+.npmrc
