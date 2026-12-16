@@ -1,56 +1,67 @@
-import { requireMedia } from "./route.js"
+import { dispose, hide, idle, lifetime } from "./source.js"
+import { reserve } from "./delivery.js"
 
 const source = { type: "string", description: "Local file path or media: reference from this session." }
-const segment = {
+const segment = limit => ({
   source,
   start: { type: "number", minimum: 0, description: "Inclusive start in seconds from the beginning of the file." },
-  end: { type: "number", description: "Exclusive end in seconds. At most 12 seconds per read." },
-}
+  end: { type: "number", description: `Exclusive end in seconds. Read 0.001 to ${limit} seconds.` },
+})
 const video = {
-  ...segment,
-  kind: { type: "string", enum: ["frames", "audio", "both"], description: "Select tracks. Defaults to both." },
-  fps: { type: "number", minimum: 0.1, maximum: 8, description: "Maximum sampled frames per second (default 2, at most 16 frames)." },
+  ...segment(12),
+  kind: { type: "string", enum: ["frames", "audio", "both"], description: "Defaults to frames, plus audio if available in this interval and supported by this route." },
+  fps: { type: "number", minimum: 0.1, maximum: 8, description: "At most 16 frames. Default: 2 fps, reduced to fit longer intervals." },
   size: { type: "integer", minimum: 16, maximum: 1024, description: "Maximum long side in pixels (default 640)." },
   crop: { type: "object", description: "Rectangle in original source pixels before scaling.",
     properties: { x: { type: "integer" }, y: { type: "integer" }, width: { type: "integer" }, height: { type: "integer" } },
     required: ["x", "y", "width", "height"], additionalProperties: false },
 }
 const definitions = [
-  ["get_media_info", "Inspect duration, tracks, dimensions and FPS of a local media source before selecting segments.", { source }],
-  ["read_audio", "Listen to a selected audio interval of a local recording or video.", segment],
-  ["read_video", "Inspect a local video interval as timestamped frames, audio or both. Use frames for silent clips.", video],
+  ["get_media_info", "Inspect duration, tracks, dimensions and FPS of a local media source before selecting segments.", { source }, "info"],
+  ["get_media_overview", "Local timeline only: scene changes and non-silent ranges, not speech. Up to 300s with video, 1800s audio-only. Continue at nextStart.", {
+    source, start: segment(300).start, end: { type: "number", description: "Exclusive end in seconds; defaults to window or file end." },
+    kind: { type: "string", enum: ["audio"], description: "Skip video decoding; omit to analyze all available tracks." },
+  }, "overview"],
+  ["read_audio", "Listen to up to 30 seconds of a local recording or video.", segment(30), "audio"],
+  ["read_video", "Inspect up to 12 seconds as timestamped frames, audio or both. Use frames for silent clips. GIF, APNG and animated WebP: one cycle if supported by local FFmpeg and FFprobe.", video, "video"],
 ]
 
 export async function register(ctx, run) {
   const added = new Set()
   await ctx.tool.transform(editor => {
     added.clear()
-    for (const [name, description, properties] of definitions) {
+    for (const [name, description, properties, operation] of definitions) {
       if (editor.get(name)) continue
       added.add(name)
       editor.add({
         name, description, options: { codemode: false },
         input: { type: "object", properties, additionalProperties: false,
-          required: name === "get_media_info" ? ["source"] : Object.keys(segment) },
+          required: ["audio", "video"].includes(operation) ? ["source", "start", "end"] : ["source"] },
         async execute(input, call) {
-          const kind = name === "get_media_info" ? "info" : name === "read_audio" ? "audio" : input.kind ?? "both"
+          const kind = operation === "video" ? input.kind ?? "both" : operation
           const state = sessions.get(call.sessionID)
-          if (!state) throw Error("Media tools inactive for this session.")
+          if (!state?.selected) throw Error("Media tools inactive for this session.")
           if (++state.calls > 12) throw Error("Limit of 12 media calls per turn. Continue in the next user turn.")
-          if (kind !== "info") requireMedia(state.selected, kind)
-          const result = await run(state, kind, input, call)
+          const result = await run(state, kind, input, call, operation)
           call.signal?.throwIfAborted()
+          reserve(state, result.content)
+          state.touch()
           return result
         },
       })
     }
   })
   const sessions = new Map()
-  return (event, selected) => {
+  const memory = { used: 0 }
+  function scope(event, selected) {
     const { sessionID } = event
-    clearTimeout(sessions.get(sessionID)?.timer)
+    let state = sessions.get(sessionID)
     if (!selected) {
-      sessions.delete(sessionID)
+      if (state) {
+        state.selected = undefined
+        hide(state)
+        state.touch()
+      }
       for (const name of added) delete event.tools[name]
       return
     }
@@ -59,8 +70,30 @@ export async function register(ctx, run) {
       if (m.role === "user") break
       if (m.role === "tool") calls += m.content.filter(p => added.has(p.name)).length
     }
-    const state = { selected, calls, timer: setTimeout(() => sessions.delete(sessionID), 15 * 60 * 1000).unref() }
-    sessions.set(sessionID, state)
+    if (!state) {
+      state = { memory, touch() {
+        clearTimeout(state.timer)
+        state.timer = setTimeout(() => {
+          idle(state)
+          if (state.sources?.size) {
+            if ([...state.sources.values()].some(entry => entry.timer)) state.touch()
+            return
+          }
+          dispose(state)
+          sessions.delete(sessionID)
+        }, lifetime).unref()
+      } }
+      sessions.set(sessionID, state)
+    }
+    state.calls = calls
+    state.reserved = 0
+    state.selected = selected
+    state.touch()
     return state
   }
+  scope.close = () => {
+    for (const state of sessions.values()) dispose(state)
+    sessions.clear()
+  }
+  return scope
 }

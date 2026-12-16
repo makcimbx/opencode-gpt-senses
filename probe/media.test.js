@@ -4,8 +4,10 @@ import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { profile } from "./profile.js"
+import { animationFixture } from "./fixtures.js"
+import plugin from "../src/index.js"
 import { withSource } from "../src/source.js"
-import { inspect, metadata, processMedia, readMedia, selection } from "../src/media.js"
+import { inspect, interval, metadata, processMedia, readMedia, selection } from "../src/media.js"
 
 test("selection validates finite ranges, budgets and source crop", () => {
   const info = { duration: 12, width: 1920, height: 1080, video: true, audio: true }
@@ -17,13 +19,107 @@ test("selection validates finite ranges, budgets and source crop", () => {
     { crop: { x: 1, y: 1, width: 1920, height: 1080 } }, { crop: { x: 0, y: 0, width: 0, height: 1 } }]) {
     assert.throws(() => select(bad), /Choose/)
   }
-  assert.throws(() => select({ start: 0 }), /16 frames/)
+  assert.equal(select({ start: 0 }).frames, 16)
+  assert.throws(() => select({ start: 0, fps: 2 }), /16 frames/)
   assert.throws(() => select({ fps: 8, size: 1024 }), /2 MiB/)
+})
+
+test("decimal bounds tolerate subtraction error but not another millisecond", () => {
+  for (const [start, end, limit] of [[4.1, 16.1, 12], [2.2, 32.2, 30], [4.1, 304.1, 300], [2.2, 1802.2, 1800]]) {
+    assert.doesNotThrow(() => interval({}, start, end, limit))
+    assert.throws(() => interval({}, start, end + 0.001, limit), /Choose/)
+    assert.throws(() => interval({}, start, Infinity, limit), /Choose/)
+  }
+  assert.doesNotThrow(() => interval({}, 4.1, 4.101, 30))
+  assert.throws(() => interval({}, 4.1, 4.10099, 30), /Choose/)
 })
 
 function render(file, ...args) {
   execFileSync("ffmpeg", ["-nostdin", "-v", "error", ...args, file], { timeout: 15000 })
 }
+
+test("one cycle with unequal delays and composited pixels, paths and inline files on an image-only route", async t => {
+  const { cwd, cleanup } = profile()
+  t.after(cleanup)
+  const hooks = {}, tools = {}
+  const model = { providerID: "openai", id: "gpt-6.3-astra", package: "@opencode/ai/providers/openai/responses",
+    settings: { baseURL: "https://chatgpt.com/backend-api/codex" }, capabilities: { input: ["image"] } }
+  t.after(await plugin.setup({ app: { version: "unknown" }, model: { list: () => ({ data: [model] }) },
+    location: { directory: cwd, project: { canonical: cwd } }, permission: { assert() {} },
+    tool: { transform: fn => fn({ get() {}, add(tool) { tools[tool.name] = tool } }) },
+    session: { hook(name, fn) { hooks[name] = fn } }, aisdk: { hook() {} } }))
+  for (const format of ["gif", "apng", "webp"]) {
+    const file = animationFixture(cwd, format)
+    const call = { sessionID: format, model, tools, messages: [{ role: "user", content: [{ type: "media",
+      media: { mediaType: `image/${format}`, source: { type: "bytes", data: readFileSync(file) } } }] }] }
+    const original = { ...call }
+    await hooks.context(call)
+    await hooks.compaction(original)
+    assert.match(original.messages[0].content[0].text, /omitted/)
+    for (const source of [file, call.messages[0].content[0].text.match(/media:\w+/)[0]]) {
+      const read = async (name, args) => (await tools[name].execute({ source, ...args }, call)).content
+      const info = JSON.parse((await read("get_media_info"))[0].text)
+      assert.equal(info.duration, format === "webp" ? 1.125 : 1)
+      const view = JSON.parse((await read("get_media_overview"))[0].text)
+      assert.equal(view.activeAudio, null)
+      assert.equal(view.more, false)
+      assert.ok(view.sceneChanges.includes(0.25))
+      const args = { start: 0.25, end: 1, fps: 4, crop: { x: 8, y: 8, width: 48, height: 48 } }
+      const parts = await read("read_video", args)
+      assert.deepEqual(parts.filter(p => p.type === "text").map(p => p.text), ["Frame at 0.25 s", "Frame at 0.75 s"])
+      for (const i of [1, 3]) {
+        const pixels = execFileSync("ffmpeg", ["-v", "error", "-i", "-", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+          { input: Buffer.from(parts[i].uri.split(",")[1], "base64") })
+        assert.equal(pixels.length, 48 * 48)
+        assert.ok(pixels[8] > 220 && (i === 1 ? pixels[40] < 30 : pixels[40] > 220))
+      }
+      await assert.rejects(read("read_video", { ...args, kind: "both" }), /No audio/)
+      await assert.rejects(read("read_video", { ...args, end: 2 }), /within the file/)
+    }
+    await assert.rejects(readMedia(file, "info", {}, AbortSignal.abort()), /aborted/)
+    await assert.rejects(inspect(file, t.signal, (p, args, signal) =>
+      processMedia(p, ["-f", "missing_decoder", ...args], signal)), /Update FFmpeg/)
+  }
+  const fake = async (_, args) => ({ data: JSON.stringify(args.includes("-read_intervals")
+    ? { frames: [{ pts_time: 0 }] } : { format: { format_name: "apng" }, streams: [{ codec_type: "video" }] }) })
+  assert.equal((await inspect("unknown", t.signal, fake)).duration, "unknown")
+  const movie = join(cwd, "clip.mp4")
+  render(movie, "-f", "lavfi", "-i", "color=d=1", "-f", "lavfi", "-i", "sine=d=1")
+  const call = { sessionID: "video", model, tools, messages: [{ role: "user", content: [{ type: "media",
+    media: { mediaType: "video/mp4", source: { type: "bytes", data: readFileSync(movie) } } }] }] }
+  await hooks.context(call)
+  assert.deepEqual(call.messages[0].content.map(p => p.type), ["text"])
+  assert.ok(!tools.video_read)
+  for (const source of [movie, call.messages[0].content[0].text.match(/media:\w+/)[0]]) {
+    const result = await tools.read_video.execute({ source, start: 0, end: 1 }, call)
+    assert.deepEqual(result.content.map(p => p.mime ?? p.type), ["text", "image/jpeg", "text", "image/jpeg"])
+    for (const kind of ["audio", "both"]) {
+      await assert.rejects(tools.read_video.execute({ source, start: 0, end: 1, kind }, call), /Audio delivery unavailable/)
+    }
+  }
+})
+
+test("30s WAV from speech and video; video reads keep the 12s limit and sample the full window", async t => {
+  const { cwd, cleanup } = profile()
+  t.after(cleanup)
+  const audio = join(cwd, "speech.wav"), clip = join(cwd, "speech.mkv")
+  render(audio, "-f", "lavfi", "-i", "flite=text='Hello world':voice=slt,apad=whole_dur=33", "-ar", "16000", "-fflags", "+bitexact")
+  render(clip, "-f", "lavfi", "-i", "color=black:s=64x64:r=24:d=33", "-i", audio, "-c:a", "copy")
+  const expected = readFileSync(audio).subarray(44, 44 + 960000)
+  for (const file of [audio, clip]) {
+    const { content } = await readMedia(file, "audio", { start: 0, end: 30 })
+    const data = Buffer.from(content[1].uri.split(",")[1], "base64")
+    assert.equal(data.readUInt32LE(40), 960000)
+    assert.ok(data.subarray(44).equals(expected))
+    await assert.rejects(readMedia(file, "audio", { start: 0, end: 30.001 }), /to 30/)
+  }
+  await assert.rejects(readMedia(clip, "audio", { start: 0, end: 13 }, t.signal, { operation: "video" }), /to 12/)
+  for (const [end, fps, count, last] of [[13, undefined, 16, 12.5], [17, undefined, 16, 16.25], [17, 1, 12, 16]]) {
+    const { content } = await readMedia(clip, "frames", { start: 5, end, fps })
+    assert.equal(content.length, count * 2)
+    assert.equal(content.at(-2).text, `Frame at ${last} s`)
+  }
+})
 
 test("metadata is text only, missing parameters and broken inputs are explicit", async t => {
   const { cwd, cleanup } = profile()
@@ -37,6 +133,9 @@ test("metadata is text only, missing parameters and broken inputs are explicit",
   assert.equal(content[0].type, "text")
   assert.deepEqual(JSON.parse(content[0].text), { duration: 2, video: true, audio: false, width: 192, height: 128, fps: 10 })
   await assert.rejects(readMedia(silent, "audio", { start: 0, end: 1 }), /No audio track/)
+  const video = input => readMedia(silent, "both", { start: 0, end: 1, ...input }, null, { operation: "video" })
+  assert.equal((await video()).content.filter(p => p.mime === "image/jpeg").length, 2)
+  await assert.rejects(video({ kind: "both" }), /No audio track/)
   assert.deepEqual(await inspect(audio, t.signal), { duration: 1, video: false, audio: true })
   assert.deepEqual(metadata({ streams: [{ codec_type: "video", avg_frame_rate: "0/0" }] }),
     { duration: "unknown", video: true, audio: false, width: "unknown", height: "unknown", fps: "unknown" })

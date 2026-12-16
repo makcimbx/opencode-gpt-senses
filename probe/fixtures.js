@@ -5,9 +5,30 @@ import { join } from "node:path"
 const palette = ["red", "green", "blue", "yellow", "orange", "purple"]
 const vocabulary = "apple banana tiger garden lemon mountain piano river sunshine window zebra ocean elephant rocket basket candle rabbit cookie".split(" ")
 
+export function animationFixture(dir, format, single = false) {
+  const file = join(dir, `${single ? "still" : "loop"}.${format}`)
+  const source = "color=black:s=64x64:r=4:d=1,drawbox=x=0:w=32:h=64:color=white:t=fill:enable='gte(n,1)'," +
+    "drawbox=x=32:w=32:h=64:color=white:t=fill:enable='gte(n,3)',select='not(eq(n,2))'"
+  const codec = format === "webp" ? (single ? "libwebp" : "libwebp_anim") : format
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", source, "-fps_mode", "vfr", "-c:v", codec,
+    ...(single ? ["-frames:v", "1"] : format === "apng" ? ["-plays", "0", "-final_delay", "1/4"] : ["-loop", "0"]), file])
+  return file
+}
+
 export function answer(text) {
   return (text.toLowerCase().match(/[a-z]+/g) ?? []).filter(w =>
     palette.includes(w) || vocabulary.includes(w) || w === "missing")
+}
+
+export const thirtyPrompt = "Call read_audio exactly once on the attachment for [0,30). Report the three spoken English words near the end."
+export const videoPrompt = "Use the attached video by its media: reference. First call get_media_info, then read_audio for [0,3). Listen to the spoken starting time. Call read_video with both tracks at 2 fps only for the four seconds beginning at that time. Report the two colors in order of appearance, then the three English words spoken in that segment."
+export const recallPrompt = "Repeat your previous answer in the same order without calling tools."
+
+export function thirty(dir) {
+  const file = "recording.wav"
+  execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-i", "attachment.wav", "-af",
+    "adelay=25500:all=1,apad=whole_dur=30", "-t", "30", "-map_metadata", "-1", "-fflags", "+bitexact", file], { cwd: dir })
+  return file
 }
 
 export function video(dir, first, second) {

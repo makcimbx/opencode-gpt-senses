@@ -1,6 +1,44 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
+import { animation } from "./animation.js"
 
-const nonce = randomUUID()
+export const audioLimit = 2 ** 21
+const overBudget = "Audio exceeds 2 MiB Base64 for this request. Shorten the interval or request frames only."
+
+const guidance = new Map([
+  ["context_length_exceeded", "Shorten the conversation or reduce the selected media."],
+  ["request_too_large", "Request a shorter interval or smaller frames."],
+  ["unsupported_media_type", "Check the selected input format or request frames only."],
+  ["subscription_sharing_unsupported_capability", "ChatGPT token sharing prohibits audio. Use overview or frames only."],
+])
+
+export async function diagnose(response) {
+  if (![400, 413, 415, 422].includes(response?.status) ||
+      !response.headers?.get("content-type")?.includes("application/json")) return
+  try {
+    const { error } = await response.clone().json()
+    const hint = guidance.get(error?.code)
+    if (hint) console.warn(`GPT Senses: HTTP ${response.status} (${error.code}). ${hint}`)
+  } catch {
+    // Even malformed provider responses belong to the existing SDK.
+  }
+}
+
+export function markers() {
+  const key = randomBytes(32)
+  const sign = id => createHmac("sha256", key).update(id).digest("hex")
+  return {
+    make(binding, data) {
+      const id = createHash("sha256").update(JSON.stringify(binding)).update(data).digest("hex")
+      return `gpt-senses:v1:${id}:${sign(id)}`
+    },
+    check(text) {
+      for (const [, id, signature] of text.matchAll(/gpt-senses:v1:([a-f0-9]{64}):([a-f0-9]{64})/g)) {
+        if (sign(id) === signature) throw Error("Unresolved GPT Senses media marker. Check the route and request the segment again.")
+      }
+    },
+  }
+}
+const probeMarkers = markers()
 
 function wav(part) {
   if (part.type === "file" && /^data:audio\/(?:x-)?wav;base64,/i.test(part.uri)) return part.uri
@@ -11,43 +49,134 @@ function wav(part) {
 }
 
 // Stable within a session so the Responses driver can reuse its previous input prefix.
-export function prepare(event, protocol = "responses") {
+export function prepare(event, selected = "responses", signer = probeMarkers) {
+  if (typeof selected === "string") selected = { protocol: selected, audio: "compat", attachment: "compat" }
+  const { protocol, via, audio, attachment } = selected
   const refs = new Map()
   const textParts = new Set(event.messages.flatMap(m => m.role === "user"
     ? m.content.filter(p => p.type === "text").map(p => p.text) : []))
-  function encode(parts, message, call) {
+  function add(message, call, index, ref, data) {
+    const binding = [event.sessionID, event.model?.providerID, event.model?.id, protocol, via,
+      selected.endpoint, message, call, index]
+    let text = signer.make(binding, data)
+    while (textParts.has(text)) {
+      binding.push(1)
+      text = signer.make(binding, data)
+    }
+    if (refs.has(text)) throw Error("Duplicate media result. Check tool call IDs.")
+    refs.set(text, { call, ...ref })
+    return text
+  }
+  function encode(parts, message, call, mode) {
+    if (mode === "native") return parts
     return parts.map((part, index) => {
       const url = wav(part)
       if (!url) return part
-      let text = createHash("sha256").update(JSON.stringify([nonce, event.sessionID, message, call, index])).update(url).digest("hex")
-      while (textParts.has(text)) text = randomUUID()
-      refs.set(text, { call, url })
-      return { type: "text", text }
+      if (mode !== "compat") return { type: "text", text: selected.reason ?? "Audio unavailable on this route." }
+      return { type: "text", text: add(message, call, index, { url }, url) }
     })
   }
   event.messages = event.messages.map((m, message) => {
-    if (m.role === "user") return { ...m, content: encode(m.content, message) }
+    if (m.role === "user") return { ...m, content: encode(m.content, m.id ?? message, undefined, attachment) }
     if (m.role !== "tool") return m
     return { ...m, content: m.content.map(p => {
       if (p.result?.type !== "content") return p
-      if (protocol === "chat" && p.result.value.some(part => wav(part) ||
-        (p.name === "read_video" && part.mime?.startsWith("image/")))) {
-        const key = randomUUID()
-        refs.set(key, { call: p.id, parts: p.result.value })
+      if (protocol === "chat" && audio === "compat" && p.result.value.some(wav)) {
+        const key = add(m.id ?? message, p.id, "result", { parts: p.result.value }, JSON.stringify(p.result.value))
         return { ...p, result: { type: "text", value: key } }
       }
-      return { ...p, result: { ...p.result, value: encode(p.result.value, message, p.id) } }
+      return { ...p, result: { ...p.result, value: encode(p.result.value, m.id ?? message, p.id, audio) } }
     }) }
   })
-  // References are invisible to OpenCode's later audio budget. Keep only recent recordings.
-  const recordings = [...refs].filter(([, ref]) => ref.url || ref.parts.some(wav))
-  if (recordings.length > 4) {
-    for (const [key] of recordings.slice(0, -2)) refs.set(key, { call: refs.get(key).call, omitted: true })
+  // Without a send hook, conservatively account for the entire native request.
+  if (selected.fullBudget) {
+    const items = []
+    for (const message of event.messages) {
+      if (message.role === "tool") {
+        for (const p of message.content) {
+          if (p.result?.type === "content") items.push({ content: p.result.value = [...p.result.value] })
+        }
+      } else if (message.role === "user") items.push({ content: message.content = [...message.content] })
+      else if (message.role === "assistant") items.push({ role: "assistant" })
+    }
+    budget({ messages: items }, true)
   }
   return refs
 }
 
-const omitted = "Older media omitted to fit the request. Request that segment again if needed."
+const omitted = "Older audio omitted to fit the request. Request that segment again if needed."
+
+// Compaction may run without a primary request or after its markers expire.
+// Only already extracted audio on a native route can be replayed as sound.
+export function compact(event, selected) {
+  const images = new WeakMap()
+  const results = []
+  function attachment(part) {
+    const { mediaType, source } = part.media ?? {}
+    if (/^image\//i.test(mediaType)) {
+      if (!["bytes", "base64"].includes(source?.type) || !animation(source, images)) return part
+    } else if (!/^(audio|video)\//i.test(mediaType)) return part
+    return { type: "text", text: `${mediaType} attachment ${JSON.stringify(part.filename ?? "")} omitted from summary input.` }
+  }
+  function result(part) {
+    if (part.result?.type !== "content") return part
+    const value = part.result.value.map(p => {
+      if (!/^audio\//i.test(p.mime ?? p.media?.mediaType) && !/^data:audio\//i.test(p.uri)) return p
+      if (selected.audio === "native" && p.type === "file" && wav(p)) return p
+      return { type: "text", text: "Audio omitted from summary input." }
+    })
+    results.push({ content: value })
+    return { ...part, result: { ...part.result, value } }
+  }
+  event.messages = event.messages.map(m => {
+    if (m.role === "user") return { ...m, content: m.content.map(attachment) }
+    if (m.role === "tool") return { ...m, content: m.content.map(result) }
+    return m
+  })
+  // Every result here is historical, even if the last turn ends with a tool.
+  limitAudio(results, results.length, true)
+}
+
+function bytes(data) {
+  return data?.startsWith("data:") ? data.length - data.indexOf(",") - 1 : data?.length ?? 0
+}
+
+// Called synchronously after decoding, before the tool can append its result.
+export function reserve(state, parts) {
+  const size = parts?.reduce((n, p) => n + bytes(wav(p)), 0) ?? 0
+  if (state.reserved + size > audioLimit) throw Error(overBudget)
+  state.reserved += size
+}
+
+// Budget the actual request, not the complete pre-serialization session. A WS
+// continuation may contain only one tool output and no prior assistant.
+export function budget(body, context = false) {
+  const items = body.input ?? body.messages
+  if (!Array.isArray(items)) return false
+  const last = items.findLastIndex(m => m.role === "assistant" || m.type === "function_call" || m.type === "custom_tool_call")
+  return limitAudio(items, last, context, body.input ? "input_text" : "text")
+}
+
+function limitAudio(items, last, context, textType = "text") {
+  let total = 0
+  const old = []
+  for (const [i, m] of items.entries()) {
+    const parts = m.output ?? m.content
+    if (!Array.isArray(parts)) continue
+    for (const [index, part] of parts.entries()) {
+      const size = context ? bytes(wav(part)) : part.type === "input_audio" ? bytes(part.audio_url ?? part.input_audio?.data) : 0
+      if (!size) continue
+      total += size
+      if (i < last) old.push({ parts, index, size })
+    }
+  }
+  if (total <= audioLimit) return false
+  for (const { parts, index, size } of old) {
+    parts[index] = { type: textType, text: omitted }
+    if ((total -= size) <= audioLimit) return true
+  }
+  throw Error(overBudget)
+}
 
 function chatAudio(url) {
   return { type: "input_audio", input_audio: { data: url.slice(url.indexOf(",") + 1), format: "wav" } }
@@ -72,19 +201,17 @@ export function chat(body, refs) {
     if (m.role === "user" && Array.isArray(m.content)) {
       m.content = m.content.map(p => {
         const ref = p.type === "text" && get(p.text)
-        if (ref?.omitted) return { type: "text", text: omitted }
         return ref ? chatAudio(ref.url) : p
       })
     }
     if (m.role !== "tool") continue
     const ref = get(m.content, m.tool_call_id)
-    if (ref?.omitted) m.content = omitted
-    else if (ref) {
+    if (ref) {
       m.content = "Media attached in the following user message."
       pending.push({ type: "text", text: `Tool result ${ref.call}:` })
       for (const part of ref.parts) {
         if (part.type === "text") pending.push({ type: "text", text: part.text })
-        else if (wav(part)) pending.push(chatAudio(part.uri))
+        else if (wav(part)) pending.push(chatAudio(wav(part)))
         else if (part.mime?.startsWith("image/") && part.uri.startsWith("data:image/")) {
           pending.push({ type: "image_url", image_url: { url: part.uri } })
         } else throw Error("Unsupported Chat media part")
@@ -117,7 +244,7 @@ export function responses(body, refs) {
         throw Error("Unexpected audio reference in Responses")
       }
       seen.add(part.text)
-      parts[i] = ref.omitted ? { type: "input_text", text: omitted } : { type: "input_audio", audio_url: ref.url }
+      parts[i] = { type: "input_audio", audio_url: ref.url }
     }
   }
   return seen.size

@@ -18,6 +18,6 @@ export function profile() {
     XDG_STATE_HOME: join(cwd, "state"),
     OPENCODE_CONFIG_CONTENT: JSON.stringify({ plugins: [fileURLToPath(new URL("./", import.meta.url))] }),
   }
-  for (const key of ["OPENCODE_SESSION_ID", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG"]) delete env[key]
+  for (const key of ["OPENCODE_SESSION_ID", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_DB"]) delete env[key]
   return { cwd, env, cleanup: () => rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }) }
 }

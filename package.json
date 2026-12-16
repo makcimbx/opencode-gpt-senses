@@ -1,6 +1,6 @@
 {
   "name": "@makcimbx/opencode-gpt-senses",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Let GPT-6.3 Astra hear audio and inspect selected video segments in OpenCode V2 via ChatGPT or OmniRoute.",
   "keywords": ["opencode", "opencode-plugin", "gpt-6.3-astra", "audio", "video", "ffmpeg", "omniroute"],
   "repository": {

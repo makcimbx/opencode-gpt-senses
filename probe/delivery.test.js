@@ -1,8 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { chat, prepare, responses } from "../src/delivery.js"
+import { budget, chat, prepare, responses } from "../src/delivery.js"
 import plugin from "../src/index.js"
 import { requireMedia } from "../src/route.js"
+import { attachments, withSource, dispose } from "../src/source.js"
+import { readFile } from "node:fs/promises"
+import { profile } from "./profile.js"
+import { animationFixture } from "./fixtures.js"
 
 const sound = { type: "file", mime: "audio/wav", uri: "data:audio/wav;base64,QUJD" }
 const attachment = { type: "media", media: { mediaType: "audio/wav", source: { type: "base64", data: "REVG" } } }
@@ -30,7 +34,7 @@ test("plugin isolates parallel sessions and leaves plain fetches untouched", asy
   const register = { hook: (key, fn) => { hooks[key] = fn } }
   await plugin.setup({
     app: { version: "2.5.1" }, model: { list: () => ({ data: [model] }) }, session: register, aisdk: register,
-    tool: { transform() {} }, options: { routes: { "custom/astra": { profile: "chat" } } },
+    tool: { transform() {} }, options: { routes: { "custom/astra": { profile: "chat", mode: "compat" } } },
   })
   const options = { fetch: (_url, init) => init }
   hooks.sdk({ model, options })
@@ -56,8 +60,275 @@ test("plugin isolates parallel sessions and leaves plain fetches untouched", asy
   hooks.sdk({ model, options: rejected })
   const response = await rejected.fetch("original", sessions[0])
   assert.equal(response.status, 415)
-  assert.match(await response.text(), /provider rejected.*frames only/)
+  assert.equal(await response.text(), "Unsupported audio")
   assert.deepEqual(attempts, ["original"])
+})
+
+const direct = { providerID: "openai", id: "gpt-6.3-astra", package: "@opencode/ai/providers/openai/responses",
+  settings: { baseURL: "https://chatgpt.com/backend-api/codex" }, capabilities: { input: ["audio", "image"] } }
+const omni = { ...direct, providerID: "opencode-omniroute", id: "cx/gpt-6.3-astra",
+  settings: { baseURL: "http://localhost:9000/v1" }, package: "aisdk:@ai-sdk/openai-compatible" }
+
+async function setup(t, ws = "ok", version = "2.5.1", mode = "auto") {
+  const hooks = {}
+  const register = { hook(name, fn) {
+    if (name === "experimental.ws.send") {
+      if (ws === "fail") throw Error("not supported")
+      if (ws === "missing") return
+    }
+    hooks[name] = fn
+    return { dispose() {} }
+  } }
+  const models = [direct, omni]
+  const close = await plugin.setup({
+    app: { version }, model: { list: () => ({ data: models }) }, session: register, aisdk: register,
+    options: { routes: { "openai/gpt-6.3-astra": { mode } } },
+    tool: { transform() {} },
+  })
+  t.after(close)
+  async function context(model, sessionID = "s") {
+    const e = { model, sessionID, tools: {}, messages: [{ role: "tool", content: [tool("id")] }] }
+    await hooks.context(e)
+    return e.messages[0].content[0].result.value
+  }
+  return { hooks, models, context }
+}
+
+test("compaction filters originals and budgets native tool history without a primary context", async t => {
+  const { cwd, cleanup } = profile()
+  t.after(cleanup)
+  const gif = async single => ({ type: "media", media: { mediaType: "image/gif", source: {
+    type: "base64", data: (await readFile(animationFixture(cwd, "gif", single))).toString("base64"),
+  } } })
+  const text = { type: "text", text: "keep me" }
+  const video = { type: "media", media: { mediaType: "video/mp4", source: { type: "url", url: "file:///unread.mp4" } } }
+  const user = { role: "user", content: [text, await gif(true), await gif(false), attachment, video] }
+  const results = ["a", "b", "c"].map(id => {
+    const p = tool(id)
+    p.result.value[3] = { ...sound, uri: `data:audio/wav;base64,${id.repeat(1280060)}` }
+    return p
+  })
+  const messages = [user, { role: "tool", content: results }]
+  const saved = structuredClone(messages)
+  const { hooks } = await setup(t, "ok", "0.0.0-dev-1467")
+  const event = { model: direct, sessionID: "compact", messages }
+  await hooks.compaction(event)
+  assert.deepEqual(event.messages[0].content.slice(0, 2), user.content.slice(0, 2))
+  for (const part of event.messages[0].content.slice(2)) assert.match(part.text, /attachment .*omitted/)
+  const kept = event.messages[1].content
+  assert.deepEqual(kept.map(p => p.id), ["a", "b", "c"])
+  for (const p of kept) assert.deepEqual(p.result.value.slice(0, 3), tool("").result.value.slice(0, 3))
+  assert.ok(kept.slice(0, 2).every(p => /omitted/.test(p.result.value[3].text)))
+  assert.equal(kept[2].result.value[3].uri, results[2].result.value[3].uri)
+  assert.deepEqual(messages, saved)
+})
+
+test("compaction uses its own route and leaves pending primary markers, off and foreign models alone", async t => {
+  const { hooks, context, models } = await setup(t)
+  const output = (await context(direct))[3].text
+  const messages = [{ role: "user", content: [attachment] }, { role: "tool", content: [tool("x")] }]
+  for (const model of [direct, omni]) {
+    const e = { model, sessionID: "s", messages }
+    await hooks.compaction(e)
+    assert.doesNotMatch(JSON.stringify(e.messages), /gpt-senses:|media:|QUJD|REVG/)
+    assert.match(e.messages[1].content[0].result.value[3].text, /omitted/)
+  }
+  const event = { model: direct, sessionID: "s", kind: "primary",
+    frame: JSON.stringify({ input: [{ type: "function_call_output", call_id: "id", output }] }) }
+  hooks["experimental.ws.send"](event)
+  assert.match(event.frame, /QUJD/)
+  const foreign = { ...direct, id: "other" }
+  models.push(foreign)
+  const off = await setup(t, "ok", "2.5.1", "off")
+  for (const [model, handler] of [[foreign, hooks], [direct, off.hooks]]) {
+    const e = { model, sessionID: "s", messages }
+    await handler.compaction(e)
+    assert.equal(e.messages, messages)
+  }
+})
+
+test("attachment and tool positions can take different routes", () => {
+  for (const [audio, attachmentMode] of [["native", "compat"], ["compat", "native"]]) {
+    const e = { messages: [{ role: "user", content: [attachment] }, { role: "tool", content: [tool("x")] }] }
+    const refs = prepare(e, { protocol: "responses", audio, attachment: attachmentMode })
+    assert.equal(refs.size, 1)
+    assert.equal(e.messages[0].content[0] === attachment, attachmentMode === "native")
+    assert.equal(e.messages[1].content[0].result.value[3] === sound, audio === "native")
+  }
+})
+
+test("missing WebSocket hooks deactivate only Responses adaptation", async t => {
+  for (const status of ["missing", "fail"]) {
+    const { context } = await setup(t, status)
+    const value = await context(direct)
+    assert.match(value[3].text, /WebSocket interception unavailable/)
+    assert.equal(value[1].mime, "image/png")
+    assert.match(await context(omni), /^gpt-senses:v1:/)
+  }
+})
+
+test("unknown patch allows registered WS only for explicit Responses compat", async t => {
+  const automatic = await setup(t, "ok", "2.5.2")
+  assert.match((await automatic.context(direct))[3].text, /unverified/)
+  for (const status of ["missing", "fail"]) {
+    const disabled = await setup(t, status, "2.5.2", "compat")
+    assert.match((await disabled.context(direct))[3].text, /WebSocket interception unavailable/)
+  }
+  const { hooks, context } = await setup(t, "ok", "2.5.2", "compat")
+  const output = (await context(direct))[3].text
+  assert.match(output, /^gpt-senses:v1:/)
+  const event = { model: direct, sessionID: "s", kind: "primary",
+    frame: JSON.stringify({ input: [{ type: "function_call_output", call_id: "id", output }] }) }
+  hooks["experimental.ws.send"](event)
+  assert.match(event.frame, /input_audio/)
+  assert.doesNotMatch(event.frame, /gpt-senses:/)
+})
+
+test("expired, mismatched and reset markers never reach a transport", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const { hooks, context, models } = await setup(t)
+  const sent = []
+  const options = { fetch: (_, init) => sent.push(init.body) }
+  hooks.sdk({ model: omni, options })
+  const make = async () => {
+    const key = await context(omni)
+    const wav = (await context(direct, "d"))[3].text
+    const sdk = (id = "id") => options.fetch("test", { headers: { "x-opencode-session-id": "s" },
+      body: JSON.stringify({ messages: [{ role: "tool", tool_call_id: id, content: key }] }) })
+    const ws = (id = "id", model = direct) => {
+      const e = { model, sessionID: "d", kind: "primary", frame: JSON.stringify({
+        previous_response_id: "prior", input: [{ type: "function_call_output", call_id: id, output: wav }],
+      }) }
+      hooks["experimental.ws.send"](e)
+      sent.push(e.frame)
+    }
+    return { sdk, ws, wav }
+  }
+  const first = await make()
+  await first.sdk()
+  first.ws()
+  assert.equal(sent.length, 2)
+  assert.ok(sent.every(s => s.includes("input_audio") && !s.includes("gpt-senses:")))
+  sent.length = 0
+  assert.throws(() => first.ws("other"), /Unexpected/)
+  assert.throws(() => first.ws("id", omni), /Unresolved/)
+  await assert.rejects(first.sdk("other"), /Unexpected/)
+  t.mock.timers.tick(120001)
+  assert.throws(() => first.ws(), /Unresolved/)
+  await assert.rejects(first.sdk(), /Unresolved/)
+  const http = { model: direct, sessionID: "d", kind: "primary",
+    request: new Request("https://example.test", { method: "POST", body: first.wav }) }
+  await hooks["http.request"](http)
+  assert.equal(http.response.status, 400)
+  assert.match(await http.response.text(), /WebSocket/)
+  const next = await make()
+  assert.equal(next.wav, first.wav)
+  await hooks.context({ sessionID: "s", model: direct, messages: [], tools: {} })
+  models[0] = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
+  await context(direct, "d")
+  await assert.rejects(next.sdk(), /Unresolved/)
+  assert.throws(() => next.ws(), /Unresolved/)
+  assert.equal(sent.length, 0)
+  const plain = { body: JSON.stringify({ messages: [{ role: "user", content:
+    `gpt-senses:v1:${"a".repeat(64)}:${"0".repeat(64)} 40ab7174-0dd8-4efb-961d-1d7957089db5` }] }) }
+  await options.fetch("test", plain)
+  assert.deepEqual(sent, [plain.body])
+})
+
+test("provider refusals preserve status, code, type and opaque bodies with no retry", async t => {
+  const { hooks, context } = await setup(t)
+  const log = t.mock.method(console, "warn", () => {})
+  const key = await context(omni)
+  for (const [status, code] of [[400, "context_length_exceeded"], [413, "request_too_large"],
+    [415, "unsupported_media_type"], [422, "subscription_sharing_unsupported_capability"]]) {
+    const error = { code, type: "invalid_request_error", message: `Original ${code}` }
+    const response = Response.json({ error }, { status })
+    let attempts = 0
+    const options = { fetch: () => { attempts++; return response } }
+    hooks.sdk({ model: omni, options })
+    const result = await options.fetch("test", { headers: { authorization: "secret", "x-opencode-session-id": "s" },
+      body: JSON.stringify({ messages: [{ role: "tool", tool_call_id: "id", content: key }] }) })
+    assert.equal(result.status, status)
+    assert.deepEqual(await result.json(), { error })
+    assert.equal(attempts, 1)
+    const message = log.mock.calls.at(-1).arguments.join()
+    assert.match(message, new RegExp(`${status}.*${code}`))
+    assert.doesNotMatch(message, /secret|QUJD|Original|base64/)
+  }
+  assert.equal(log.mock.callCount(), 4)
+})
+
+test("three short WAVs exceed the wire budget by four bytes; the last stays readable", async t => {
+  const content = [1, 2, 3].map(n => {
+    const data = Buffer.alloc(512 * 1024, n)
+    data.write("WAVEfmt ", 8)
+    data.writeUInt32LE(48000, 28)
+    return { type: "media", media: { mediaType: "audio/wav", source: { type: "bytes", data } } }
+  })
+  for (const protocol of ["chat", "responses", "native"]) {
+    const state = { selected: { attachment: protocol === "native" ? "native" : "compat" } }
+    t.after(() => dispose(state))
+    const original = { role: "user", id: "m", content }
+    const event = { sessionID: "one", messages: [original] }
+    await attachments(event, state)
+    const label = event.messages[0].content.at(-1).text
+    assert.match(label, /budget/)
+    const key = label.match(/media:\w+/)[0]
+    assert.deepEqual(await withSource({}, { sessionID: "one" }, state.sources, key, readFile), content[2].media.source.data)
+    if (protocol === "native") {
+      assert.equal(budget(event, true), false)
+      assert.equal(event.messages[0].content.filter(p => p.type === "media").length, 2)
+    } else {
+      const refs = prepare(event, protocol)
+      const body = protocol === "chat" ? event : { input: [{ role: "user",
+        content: event.messages[0].content.map(p => ({ type: "input_text", text: p.text })) }] }
+      assert.equal((protocol === "chat" ? chat : responses)(body, refs), 2)
+      assert.equal(budget(body), false)
+    }
+    const next = { sessionID: "one", messages: [original, { role: "assistant", content: [] }, { ...original, id: "later" }] }
+    await attachments(next, state)
+    assert.equal(next.messages[2].content.filter(p => p.type === "media").length, 2)
+    assert.equal(budget(next, true), true)
+  }
+})
+
+test("count actual Base64 only; omit oldest audio without losing tool frames or IDs", () => {
+  const size = 1280104
+  const audio = n => ({ type: "input_audio", audio_url: "data:audio/wav;base64," + "A".repeat(n) })
+  const fresh = { type: "function_call_output", call_id: "new", output: [audio(size)] }
+  const previous = Array.from({ length: 4 }, (_, i) => ({ ...tool(String(i)), result: { type: "content",
+    value: [...tool("").result.value.slice(0, 3), { ...sound, uri: audio(size).audio_url }] } }))
+  const input = previous.map(p => ({ type: "function_call_output", call_id: p.id, output: [
+    { type: "input_image" }, { type: "input_text", text: "timestamp" }, audio(size),
+  ] }))
+  input.push({ type: "function_call", call_id: "new" }, fresh)
+  assert.equal(budget({ input }), true)
+  assert.ok(input.slice(0, 4).every((p, i) => p.call_id === String(i) && p.output[0].type === "input_image"
+    && p.output[1].text === "timestamp" && /omitted/.test(p.output[2].text)))
+  assert.equal(budget({ previous_response_id: "1", input: [fresh] }), false)
+  assert.equal(fresh.output[0].audio_url, audio(size).audio_url)
+  const exact = { input: [{ role: "user", content: [audio(2 ** 21 - size)] }, fresh] }
+  assert.equal(budget(exact), false)
+  exact.input[0].content.push(audio(4))
+  assert.throws(() => budget(exact), /Shorten/)
+  const e = { messages: [{ role: "tool", content: previous }] }
+  const native = { messages: [...e.messages, { role: "assistant" }, { role: "tool", content: [previous[0]] }] }
+  prepare(native, { protocol: "responses", audio: "native", fullBudget: true })
+  assert.ok(native.messages[0].content.every(p => p.result.value[3].text.includes("omitted")))
+  assert.equal(native.messages[2].content[0].result.value[3].uri, audio(size).audio_url)
+  assert.ok(previous.every(p => p.result.value[3].uri))
+  const refs = prepare(e, "chat")
+  const body = { messages: e.messages[0].content.map(p => ({ role: "tool", tool_call_id: p.id, content: p.result.value })) }
+  body.messages.push({ role: "assistant", content: "ok" }, { role: "user", content: [
+    { type: "input_audio", input_audio: { data: "B".repeat(size), format: "wav" } },
+  ] })
+  assert.equal(chat(body, refs), 4)
+  assert.equal(budget(body), true)
+  assert.deepEqual(body.messages.slice(0, 4).map(m => m.tool_call_id), ["0", "1", "2", "3"])
+  const parts = body.messages[4].content
+  assert.equal(parts.filter(p => p.type === "image_url").length, 4)
+  assert.equal(parts.filter(p => /omitted/.test(p.text)).length, 4)
+  assert.equal(body.messages.at(-1).content[0].input_audio.data.length, size)
 })
 
 test("frame-only selection remains available when the audio route is unavailable", () => {

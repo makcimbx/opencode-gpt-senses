@@ -2,6 +2,39 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { register } from "../src/tools.js"
 
+test("parallel long reads reserve once before history; a later step can proceed", async t => {
+  const tools = {}
+  const sound = { type: "file", uri: "data:audio/wav;base64," + "Q".repeat(1280104) }
+  const scope = await register({ tool: { transform: fn => fn({
+    get: key => tools[key], add: t => { tools[t.name] = t },
+  }) } }, async () => ({ content: [sound] }))
+  t.after(scope.close)
+  const event = { sessionID: "s", messages: [] }
+  const run = () => tools.read_audio.execute({ start: 0, end: 30 }, event)
+  scope(event, { audio: "native" })
+  const [first, second] = await Promise.allSettled([run(), run()])
+  assert.equal(first.value.content[0], sound)
+  assert.match(second.reason.message, /2 MiB.*Shorten/)
+  scope(event, { audio: "native" })
+  assert.equal((await run()).content[0], sound)
+})
+
+test("operation stays distinct from requested tracks", async () => {
+  const tools = {}
+  const scope = await register({ tool: { transform: fn => fn({
+    get: key => tools[key], add: t => { tools[t.name] = t },
+  }) } }, (_, kind, input, call, operation) => [operation, kind])
+  const call = { sessionID: "one" }
+  scope(call, { audio: "native" })
+  const args = { source: "clip.mp4", start: 0, end: 1 }
+  assert.deepEqual(tools.get_media_info.input.required, ["source"])
+  assert.deepEqual(tools.get_media_overview.input.required, ["source"])
+  assert.deepEqual(await tools.get_media_overview.execute({ source: args.source, kind: "audio" }, call), ["overview", "overview"])
+  for (const name of ["read_audio", "read_video"]) assert.deepEqual(tools[name].input.required, Object.keys(args))
+  assert.deepEqual(await tools.read_audio.execute(args, call), ["audio", "audio"])
+  assert.deepEqual(await tools.read_video.execute({ ...args, kind: "audio" }, call), ["video", "audio"])
+})
+
 test("a continuation counts earlier calls, a new turn resets the limit", async () => {
   const tools = {}
   const scope = await register({ tool: { transform: fn => fn({
@@ -9,7 +42,7 @@ test("a continuation counts earlier calls, a new turn resets the limit", async (
   }) } }, () => "ok")
   const event = { sessionID: "one", messages: [{ role: "user" }, { role: "tool",
     content: Array(11).fill({ name: "read_video" }) }] }
-  const call = () => tools.get_media_info.execute({}, event)
+  const call = () => tools.get_media_overview.execute({ source: "clip.mp4" }, event)
   scope(event, {})
   assert.equal(await call(), "ok")
   await assert.rejects(call(), /12 media calls/)
@@ -21,17 +54,18 @@ test("a continuation counts earlier calls, a new turn resets the limit", async (
 test("tools follow the route, avoid collisions and leave read unchanged", async () => {
   for (const collision of [false, true]) {
     const tools = { read: { original: true } }
-    if (collision) tools.read_audio = { original: true }
+    if (collision) tools.read_audio = tools.get_media_overview = { original: true }
     const scope = await register({ tool: { transform: fn => fn({
       get: key => tools[key], add: t => { tools[t.name] = t },
     }) } }, (_state, kind) => kind)
     const event = { sessionID: "one", tools: { ...tools } }
     scope(event, { frames: true, audio: "unavailable" })
-    assert.deepEqual(Object.keys(event.tools).sort(), ["get_media_info", "read", "read_audio", "read_video"])
+    assert.deepEqual(Object.keys(event.tools).sort(), ["get_media_info", "get_media_overview", "read", "read_audio", "read_video"])
+    if (!collision) assert.equal(await tools.get_media_overview.execute({ source: "a" }, event), "overview")
     assert.equal(await tools.read_video.execute({ kind: "frames" }, event), "frames")
-    await assert.rejects(tools.read_video.execute({}, event), /Audio delivery unavailable/)
+    assert.equal(await tools.read_video.execute({}, event), "both") // default resolved after inspection
     scope(event, undefined)
-    assert.deepEqual(event.tools, collision ? { read: { original: true }, read_audio: { original: true } } : { read: { original: true } })
+    assert.deepEqual(event.tools, collision ? { read: { original: true }, read_audio: { original: true }, get_media_overview: { original: true } } : { read: { original: true } })
     await assert.rejects(tools.get_media_info.execute({}, event), /inactive/)
   }
 })
