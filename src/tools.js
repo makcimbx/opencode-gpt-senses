@@ -41,7 +41,6 @@ export async function register(ctx, run) {
           const kind = operation === "video" ? input.kind ?? "both" : operation
           const state = sessions.get(call.sessionID)
           if (!state?.selected) throw Error("Media tools inactive for this session.")
-          if (++state.calls > 12) throw Error("Limit of 12 media calls per turn. Continue in the next user turn.")
           const result = await run(state, kind, input, call, operation)
           call.signal?.throwIfAborted()
           reserve(state, result.content)
@@ -65,11 +64,6 @@ export async function register(ctx, run) {
       for (const name of added) delete event.tools[name]
       return
     }
-    let calls = 0
-    for (const m of (event.messages ?? []).slice().reverse()) {
-      if (m.role === "user") break
-      if (m.role === "tool") calls += m.content.filter(p => added.has(p.name)).length
-    }
     if (!state) {
       state = { memory, touch() {
         clearTimeout(state.timer)
@@ -85,7 +79,6 @@ export async function register(ctx, run) {
       } }
       sessions.set(sessionID, state)
     }
-    state.calls = calls
     state.reserved = 0
     state.selected = selected
     state.touch()

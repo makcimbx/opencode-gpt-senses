@@ -6,6 +6,8 @@ import { overlaps, overview } from "./overview.js"
 import { requireMedia } from "./route.js"
 
 const maxResult = 2 * 1024 * 1024
+// Keep timing data private and tied to the same lifetime and invalidation as metadata.
+const timelines = new WeakMap()
 
 export function interval(info, start, end, limit) {
   const tolerance = Math.min(1e-9, 4 * Number.EPSILON * end)
@@ -145,13 +147,14 @@ export async function inspect(file, signal, run = processMedia) {
     const end = Number(last?.pts_time) + Number(last?.duration_time)
     if (!log && frames.length < 4097 && Number.isFinite(end) && last.duration_time > 0) {
       info.duration = Math.round(end * 1e6) / 1e6
+      timelines.set(info, { starts: frames.map(f => Number(f.pts_time)), end: info.duration })
     }
   }
   return info
 }
 
 function extract(file, range, args, job) {
-  const seek = range.animation ? ["-ignore_loop", "1", "-t", range.end.toFixed(6)]
+  const seek = range.indices ? ["-ignore_loop", "1"]
     : ["-ss", range.start.toFixed(6), "-t", range.duration.toFixed(6)]
   return job.run("ffmpeg", ["-nostdin", "-hide_banner", "-nostats", "-xerror",
     ...localInput, ...seek,
@@ -175,30 +178,74 @@ async function sound(file, range, job) {
   return [{ type: "text", text: `Audio [${range.start}, ${range.end}) s` }, media("audio/wav", data)]
 }
 
+async function animationSelection(file, info, range, job) {
+  let timeline = timelines.get(info)
+  if (!timeline || timeline.end < range.end) {
+    // These demuxers emit one packet per frame. Read timing, not decoded pixels.
+    const { data, log } = await job.run("ffprobe", ["-v", "error", ...localInput, "-ignore_loop", "1",
+      "-read_intervals", `%${range.end.toFixed(6)}`, "-show_entries", "packet=pts_time,duration_time",
+      "-of", "csv=p=0", "-i", file], job.signal, maxResult)
+    const starts = []
+    let end = 0
+    for (const row of data.toString().trim().split(/\r?\n/)) {
+      const [pts, duration] = row.split(",").map(Number)
+      if (!Number.isFinite(pts) || pts <= starts.at(-1)) throw Error("Invalid animation timestamps. Convert to MP4.")
+      starts.push(pts)
+      end = pts + duration
+    }
+    if (log || !(end > range.start)) throw Error("No reliable animation timing. Check the interval or convert to MP4.")
+    timeline = { starts, end }
+    if (starts.length <= 4096) timelines.set(info, timeline)
+  }
+
+  // Sample the frame on screen, not the next frame to start. A hold can cover
+  // several samples, but its composited image only needs to be sent once.
+  const { starts, end } = timeline
+  const indices = new Set()
+  let index = 0
+  for (let i = 0; i < range.frames; i++) {
+    const time = range.start + i / range.fps
+    if (time >= end) break
+    const tolerance = 2 * Number.EPSILON * time
+    while (starts[index + 1] <= time + tolerance) index++
+    if (starts[index] <= time) indices.add(index)
+  }
+  if (!indices.size) throw Error("No animation frames in this interval. Select another interval.")
+  return [...indices]
+}
+
 async function pictures(file, range, job) {
-  const { start, end, size, fps, crop, frames } = range
+  const { start, end, size, fps, crop, frames, indices } = range
   const filters = [
     "settb=AVTB",
-    `trim=start=${range.animation ? start : 0}:end=${(range.animation ? end : range.duration).toFixed(6)}`,
-    `select='isnan(prev_selected_t)+gte(t-prev_selected_t,${1 / fps}-0.0000001)'`,
+    ...(indices ? [
+      `trim=end_frame=${indices.at(-1) + 1}`,
+      `select='${indices.map(n => `eq(n,${n})`).join("+")}'`,
+    ] : [
+      `trim=start=0:end=${range.duration.toFixed(6)}`,
+      `select='isnan(prev_selected_t)+gte(t-prev_selected_t,${1 / fps}-0.0000001)'`,
+    ]),
     ...(crop ? [`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`] : []),
     `scale='min(iw,${size})':'min(ih,${size})':force_original_aspect_ratio=decrease`,
     "showinfo=checksum=false",
   ]
   const { data, log } = await extract(file, range, ["-map", "0:V:0", "-vf", filters.join(","),
-    "-frames:v", String(frames), "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe"], job)
+    "-frames:v", String(indices?.length ?? frames), "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe"], job)
   const content = []
   let pos = 0, last = -1
   for (const match of log.matchAll(/Parsed_showinfo_\d+ .+?\] n:\s*\d+ pts:\s*(-?\d+)/g)) {
     if (pos === data.length) break
-    const time = Math.round((range.animation ? 0 : start) * 1e6 + Number(match[1])) / 1e6
+    const time = indices ? Math.max(start, Number(match[1]) / 1e6)
+      : Math.round(start * 1e6 + Number(match[1])) / 1e6
     const stop = data.indexOf(Buffer.from([0xff, 0xd9]), pos)
     if (stop < 0 || time < start || time >= end || time <= last) break
     content.push({ type: "text", text: `Frame at ${time} s` }, media("image/jpeg", data.subarray(pos, stop + 2)))
     last = time
     pos = stop + 2
   }
-  if (!pos || pos !== data.length) throw Error("No reliable timestamped frames. Try another interval or convert to MP4.")
+  if (!pos || pos !== data.length || (indices && content.length !== indices.length * 2)) {
+    throw Error("No reliable timestamped frames. Try another interval or convert to MP4.")
+  }
   return content
 }
 
@@ -212,7 +259,7 @@ async function tracks(file, kind, input, operation, info, job, selected) {
       (!info.audio || !overlaps(info.audioRange, input.start, input.end) || selected?.audio === "unavailable")) kind = "frames"
   const range = selection(info, kind, input, operation)
   if (selected) requireMedia(selected, kind)
-  range.animation = info.animation
+  if (info.animation) range.indices = await animationSelection(file, info, range, job)
   const readers = kind === "both" ? [pictures, sound] : [kind === "frames" ? pictures : sound]
   const results = await Promise.allSettled(readers.map(read => read(file, range, job).catch(job.abort)))
   job.check()

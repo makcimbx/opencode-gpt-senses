@@ -73,6 +73,20 @@ test("one cycle with unequal delays and composited pixels, paths and inline file
         assert.equal(pixels.length, 48 * 48)
         assert.ok(pixels[8] > 220 && (i === 1 ? pixels[40] < 30 : pixels[40] > 220))
       }
+      // Reuse the pixel-checked JPEGs to distinguish the held frame from its successor.
+      for (const [start, end, expected] of [
+        [0.4, 0.6, [[0.4, 1]]],
+        [0.4, 0.95, [[0.4, 1], [0.75, 3]]],
+        [0.5, 0.75, [[0.5, 1]]],
+        [0.749, 0.75, [[0.749, 1]]],
+        [0.75, 0.751, [[0.75, 3]]],
+        [0.75, 1, [[0.75, 3]]],
+        [0.9, 1, [[0.9, 3]]],
+      ]) {
+        const actual = await read("read_video", { ...args, start, end })
+        assert.deepEqual(actual, expected.flatMap(([time, i]) =>
+          [{ type: "text", text: `Frame at ${time} s` }, parts[i]]), `${format} [${start},${end})`)
+      }
       await assert.rejects(read("read_video", { ...args, kind: "both" }), /No audio/)
       await assert.rejects(read("read_video", { ...args, end: 2 }), /within the file/)
     }

@@ -35,20 +35,24 @@ test("operation stays distinct from requested tracks", async () => {
   assert.deepEqual(await tools.read_video.execute({ ...args, kind: "audio" }, call), ["video", "audio"])
 })
 
-test("a continuation counts earlier calls, a new turn resets the limit", async () => {
+test("comparing many references can continue in the same turn", async t => {
   const tools = {}
   const scope = await register({ tool: { transform: fn => fn({
     get: key => tools[key], add: t => { tools[t.name] = t },
-  }) } }, () => "ok")
-  const event = { sessionID: "one", messages: [{ role: "user" }, { role: "tool",
-    content: Array(11).fill({ name: "read_video" }) }] }
-  const call = () => tools.get_media_overview.execute({ source: "clip.mp4" }, event)
-  scope(event, {})
-  assert.equal(await call(), "ok")
-  await assert.rejects(call(), /12 media calls/)
-  event.messages.push({ role: "user" })
-  scope(event, {})
-  assert.equal(await call(), "ok")
+  }) } }, (_, kind, input) => ({ content: [{ type: "text", text: input.source }] }))
+  t.after(scope.close)
+  const event = { sessionID: "one", messages: [{ role: "user" }] }
+  for (const name of ["get_media_info", "get_media_overview", "read_video", "read_audio"]) {
+    scope(event, { frames: true, audio: "native" })
+    const content = []
+    for (let i = 0; i < 16; i++) {
+      const source = `ref-${i}.mp4`
+      const result = await tools[name].execute({ source, start: 0, end: 1 }, event)
+      assert.equal(result.content[0].text, source)
+      content.push({ name, result })
+    }
+    event.messages.push({ role: "tool", content })
+  }
 })
 
 test("tools follow the route, avoid collisions and leave read unchanged", async () => {
