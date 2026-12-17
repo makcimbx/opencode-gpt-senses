@@ -92,7 +92,11 @@ export function route(model, entries = {}, { ws = true, sdk = true, http = true,
   // Both Chat drivers can drop WAV before serialization even with declared audio.
   const native = protocol === "responses" && input.includes("audio")
   const verified = astra && known && detected !== "api" && protocol === expected && (!profile || profile === detected)
-  const audio = mode === "auto" ? (native ? "native" : "compat") : mode
+  // Core replaces earlier WAVs when a fifth clip arrives. That changes the
+  // Responses prefix and makes Sleev process the entire history again.
+  // Defer native WAVs only when we can also restore them on HTTP fallback.
+  const defer = via === "sleev" && ws && http
+  const audio = mode === "auto" ? (native && !defer ? "native" : "compat") : mode
   let reason
   if (via === "token-sharing") reason = "ChatGPT token sharing prohibits audio input."
   else if (via === "unknown") reason = "OpenAI connection type unconfirmed. Check the active sign-in."
@@ -113,5 +117,6 @@ export function route(model, entries = {}, { ws = true, sdk = true, http = true,
     reason = "Chat HTTP interception unavailable. Check baseURL and the OpenCode http.request hook."
   const delivery = reason ? "unavailable" : audio
   const attachment = profile === "sleev" || detected === "sleev" ? "unavailable" : delivery
-  return { protocol, driver, via, audio: delivery, attachment, frames: input.includes("image"), reason }
+  const httpFallback = mode === "auto" && native && defer && !reason
+  return { protocol, driver, via, audio: delivery, attachment, frames: input.includes("image"), reason, httpFallback }
 }

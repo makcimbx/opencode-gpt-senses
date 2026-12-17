@@ -306,6 +306,54 @@ test("Responses restores wrapped tool and attachment markers in place without cr
   assert.throws(() => responses({ input: [{ ...output(result), call_id: "other" }] }, refs), /Unexpected/)
 })
 
+test("Sleev keeps the Responses prefix stable across six clips and bounds full replays", async t => {
+  const { hooks, models } = await setup(t)
+  const model = models[0] = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
+  const event = { model, sessionID: "s", kind: "primary" }
+  const history = Array.from({ length: 3 }, (_, i) => [
+    { role: "assistant", content: [] },
+    { role: "tool", content: [tool(`a${i}`), tool(`v${i}`)] },
+  ]).flat()
+  async function request(messages) {
+    const e = { ...event, messages, tools: {} }
+    await hooks.context(e)
+    const input = e.messages.filter(m => m.role === "tool").flatMap(m => m.content.map(p => ({
+      type: "function_call_output", call_id: p.id, output: p.result.value.map(part => part.type === "file"
+        ? { type: "input_image", image_url: part.uri } : { type: "input_text", text: part.text }),
+    })))
+    return { model: model.id, input }
+  }
+  const before = await request(history.slice(0, 4))
+  const after = await request(history)
+  assert.deepEqual(after.input.slice(0, 4), before.input)
+  assert.match(after.input[0].output.at(-1).text, /^gpt-senses:v1:/)
+  function send(body) {
+    const ws = { ...event, frame: JSON.stringify(body) }
+    hooks["experimental.ws.send"](ws)
+    assert.doesNotMatch(ws.frame, /gpt-senses:/)
+    return JSON.parse(ws.frame).input
+  }
+  const full = send(after)
+  assert.deepEqual(full.map(p => p.output.at(-1).audio_url), [undefined, undefined, ...Array(4).fill(sound.uri)])
+  assert.ok(full.slice(0, 2).every(p => p.output.at(-1).text.includes("omitted")))
+  assert.ok(full.every(p => p.output[1].type === "input_image"))
+  assert.deepEqual(send({ previous_response_id: "prior", input: after.input.slice(-2) }), full.slice(-2))
+  assert.equal(history[1].content[0].result.value.at(-1), sound)
+
+  const url = `${model.settings.baseURL}/responses`
+  async function post(target, body) {
+    const e = { ...event, request: new Request(target, { method: "POST", body: JSON.stringify(body) }) }
+    await hooks["http.request"](e)
+    return e
+  }
+  const fallback = await post(url, after)
+  assert.equal(fallback.response, undefined)
+  assert.deepEqual((await fallback.request.json()).input, full)
+  assert.equal((await post(`${url}/other`, after)).response.status, 400)
+  assert.equal((await post(url, { ...after, model: "other" })).response.status, 400)
+  assert.equal((await post("https://example.org/v1/responses", after)).response.status, 400)
+})
+
 test("explicit Responses compat requires a registered WS hook even with native audio", async t => {
   for (const ws of ["missing", "fail"]) {
     const disabled = await setup(t, { ws, mode: "compat" })

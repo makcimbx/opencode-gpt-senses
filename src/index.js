@@ -10,11 +10,10 @@ function endpoint(model) {
   return url && url.origin + url.pathname
 }
 
-function chatTarget(state, url, body) {
+function httpTarget(state, url, body, path) {
   const target = URL.parse(url)
   return target && target.origin + target.pathname.replace(/\/$/, "") ===
-    state.endpoint?.replace(/\/$/, "") + "/chat/completions" &&
-    body.model === state.modelID && Array.isArray(body.messages)
+    state.endpoint?.replace(/\/$/, "") + path && body.model === state.modelID
 }
 
 export default {
@@ -67,7 +66,8 @@ export default {
       attachments(e, current)
       const fullBudget = selected.audio === "native" && (!ws || !http)
       const state = { model: e.model, modelID: model.modelID ?? model.id, protocol: selected.protocol,
-        driver: selected.driver, via: selected.via, endpoint: endpoint(model), until: Date.now() + 120000 }
+        driver: selected.driver, via: selected.via, httpFallback: selected.httpFallback,
+        endpoint: endpoint(model), until: Date.now() + 120000 }
       state.refs = prepare(e, { ...selected, endpoint: state.endpoint, modelID: state.modelID, fullBudget }, signer)
       if (state.refs.size) report(`driver=${state.driver} prepared=${state.refs.size}`)
       clear(e.sessionID)
@@ -101,7 +101,11 @@ export default {
       try {
         if (state && (state.protocol === "responses" || state.driver === "http") && text.trimStart().startsWith("{")) {
           const body = JSON.parse(text)
-          if (state.driver === "http" && chatTarget(state, e.request.url, body)) restored = chat(body, state.refs)
+          if (state.driver === "http" && Array.isArray(body.messages) && httpTarget(state, e.request.url, body, "/chat/completions")) {
+            restored = chat(body, state.refs)
+          } else if (state.httpFallback && Array.isArray(body.input) && httpTarget(state, e.request.url, body, "/responses")) {
+            restored = responses(body, state.refs)
+          }
           if (budget(body) || restored) output = JSON.stringify(body)
         }
         checked("http", output, restored)

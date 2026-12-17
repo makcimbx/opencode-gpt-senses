@@ -19,6 +19,23 @@ test("parallel long reads reserve once before history; a later step can proceed"
   assert.equal((await run()).content[0], sound)
 })
 
+test("Sleev limits fresh audio to four clips per step without counting frames", async t => {
+  const tools = {}
+  const scope = await register({ tool: { transform: fn => fn({
+    get: key => tools[key], add: t => { tools[t.name] = t },
+  }) } }, (_, kind) => ({ content: [{ type: "file", uri: kind === "frames" ? "data:image/jpeg;base64,AAAA" : "data:audio/wav;base64,QUJD" }] }))
+  t.after(scope.close)
+  const event = { sessionID: "s", messages: [] }
+  const selected = { via: "sleev", audio: "compat", frames: true }
+  const read = () => tools.read_audio.execute({ start: 0, end: 1 }, event)
+  scope(event, selected)
+  await Promise.all(Array.from({ length: 4 }, read))
+  await tools.read_video.execute({ kind: "frames" }, event)
+  await assert.rejects(read(), /four audio segments/)
+  scope(event, selected)
+  await read()
+})
+
 test("operation stays distinct from requested tracks", async () => {
   const tools = {}
   const scope = await register({ tool: { transform: fn => fn({

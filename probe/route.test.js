@@ -183,7 +183,7 @@ test("an API alias cannot borrow another provider's sign-in or override token sh
 test("auto uses the adapter, input capabilities and verified connection for each position", () => {
   const api = { ...direct, settings: { baseURL: "https://api.openai.com/v1" } }
   for (const [model, attachment, audio] of [
-    [direct, "native", "native"], [sleev, "unavailable", "native"],
+    [direct, "native", "native"], [sleev, "unavailable", "compat"],
     [legacy, "compat", "compat"], [{ ...sleev, capabilities: legacy.capabilities }, "unavailable", "compat"],
     [omni, "compat", "compat"], [{ ...omni, id: "codex/gpt-6.3-astra" }, "compat", "compat"],
   ]) {
@@ -194,6 +194,11 @@ test("auto uses the adapter, input capabilities and verified connection for each
     assert.equal(route(api, {}, { method }).audio, "unavailable")
   }
   assert.equal(route({ ...sleev, headers: {} }).audio, "unavailable")
+})
+
+test("Sleev auto defers native audio only with both send hooks, and honors explicit native", () => {
+  for (const hooks of [{ ws: false }, { http: false }]) assert.equal(route(sleev, {}, hooks).audio, "native")
+  assert.equal(route(sleev, { "openai/gpt-6.3-astra": { mode: "native" } }).audio, "native")
 })
 
 test("auto does not transfer support to another transport, adapter or origin", () => {
