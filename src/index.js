@@ -1,5 +1,5 @@
 import { budget, chat, compact, diagnose, markers, prepare, responses } from "./delivery.js"
-import { connection, route, routes, verifiedWebSocket } from "./route.js"
+import { connection, route, routes } from "./route.js"
 import { register } from "./tools.js"
 import { attachments, withSource } from "./source.js"
 import { readMedia } from "./media.js"
@@ -17,8 +17,8 @@ export default {
     const pending = new Map()
     const schedule = pool()
     const signer = markers()
-    let ws = false
-    const choose = (model, method) => route(model, ctx.app.version, entries, { method, ws })
+    let ws = false, sdk = false
+    const choose = (model, method) => route(model, entries, { method, ws, sdk })
     const match = (a, b) => a.providerID === b.providerID && a.id === b.id
     const scope = await register(ctx, async (state, kind, input, call, operation) => {
       return withSource(ctx, call, state.sources, input.source, (file, job, fingerprint) =>
@@ -50,8 +50,7 @@ export default {
       const current = scope(e, selected)
       if (!current) return
       attachments(e, current)
-      const fullBudget = selected.protocol === "responses" && selected.audio === "native"
-        && (!ws || !verifiedWebSocket(ctx.app.version))
+      const fullBudget = selected.audio === "native" && !ws
       const refs = prepare(e, { ...selected, endpoint: endpoint(model), fullBudget }, signer)
       const state = { model: e.model, refs, protocol: selected.protocol, via: selected.via,
         endpoint: endpoint(model), until: Date.now() + 120000 }
@@ -60,7 +59,7 @@ export default {
       state.timer = setTimeout(() => clear(e.sessionID), 120000).unref()
     })
 
-    // Explicit compat trusts registration; auto still requires route evidence.
+    // Install each transport independently so one missing hook cannot disable the other.
     try {
       const hook = await ctx.session.hook("experimental.ws.send", e => {
         const state = e.kind === "primary" && current(e.sessionID, e.model, "responses")
@@ -95,7 +94,7 @@ export default {
       }
     })
 
-    await ctx.aisdk.hook("sdk", e => {
+    function wrapChat(e) {
       const selected = choose(e.model)
       const send = e.options.fetch ?? fetch
       e.options.fetch = async (url, init) => {
@@ -115,7 +114,13 @@ export default {
         if (state && init.body.includes('"input_audio"')) await diagnose(result)
         return result
       }
-    })
+    }
+    try {
+      const hook = await ctx.aisdk.hook("sdk", wrapChat)
+      sdk = typeof hook?.dispose === "function"
+    } catch {
+      // Responses and local operations do not require the SDK hook.
+    }
     return () => {
       for (const id of pending.keys()) clear(id)
       scope.close()

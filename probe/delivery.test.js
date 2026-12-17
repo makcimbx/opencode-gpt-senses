@@ -28,14 +28,17 @@ test("user-supplied copies, foreign sessions and wrong calls cannot restore audi
   assert.throws(() => responses({ input: [{ type: "function_call_output", call_id: "x", output: key }] }, refs))
 })
 
-test("plugin isolates parallel sessions and leaves plain fetches untouched", async () => {
+test("plugin isolates parallel sessions and leaves plain fetches untouched", async t => {
   const hooks = {}
   const model = { providerID: "custom", id: "astra", package: "aisdk:@ai-sdk/openai-compatible", capabilities: { input: ["image"] } }
-  const register = { hook: (key, fn) => { hooks[key] = fn } }
-  await plugin.setup({
-    app: { version: "2.5.1" }, model: { list: () => ({ data: [model] }) }, session: register, aisdk: register,
+  const register = { hook(key, fn) {
+    hooks[key] = fn
+    return { dispose() {} }
+  } }
+  t.after(await plugin.setup({
+    model: { list: () => ({ data: [model] }) }, session: register, aisdk: register,
     tool: { transform() {} }, options: { routes: { "custom/astra": { profile: "chat", mode: "compat" } } },
-  })
+  }))
   const options = { fetch: (_url, init) => init }
   hooks.sdk({ model, options })
   const sessions = await Promise.all(["a", "b"].map(async sessionID => {
@@ -69,19 +72,18 @@ const direct = { providerID: "openai", id: "gpt-6.3-astra", package: "@opencode/
 const omni = { ...direct, providerID: "opencode-omniroute", id: "cx/gpt-6.3-astra",
   settings: { baseURL: "http://localhost:9000/v1" }, package: "aisdk:@ai-sdk/openai-compatible" }
 
-async function setup(t, ws = "ok", version = "2.5.1", mode = "auto") {
+async function setup(t, { ws, sdk, mode = "auto", app } = {}) {
   const hooks = {}
   const register = { hook(name, fn) {
-    if (name === "experimental.ws.send") {
-      if (ws === "fail") throw Error("not supported")
-      if (ws === "missing") return
-    }
+    const status = name === "experimental.ws.send" ? ws : name === "sdk" ? sdk : undefined
+    if (status === "fail") throw Error("not supported")
+    if (status === "missing") return
     hooks[name] = fn
     return { dispose() {} }
   } }
   const models = [direct, omni]
   const close = await plugin.setup({
-    app: { version }, model: { list: () => ({ data: models }) }, session: register, aisdk: register,
+    app, model: { list: () => ({ data: models }) }, session: register, aisdk: register,
     options: { routes: { "openai/gpt-6.3-astra": { mode } } },
     tool: { transform() {} },
   })
@@ -110,7 +112,7 @@ test("compaction filters originals and budgets native tool history without a pri
   })
   const messages = [user, { role: "tool", content: results }]
   const saved = structuredClone(messages)
-  const { hooks } = await setup(t, "ok", "0.0.0-dev-1467")
+  const { hooks } = await setup(t)
   const event = { model: direct, sessionID: "compact", messages }
   await hooks.compaction(event)
   assert.deepEqual(event.messages[0].content.slice(0, 2), user.content.slice(0, 2))
@@ -124,7 +126,7 @@ test("compaction filters originals and budgets native tool history without a pri
 })
 
 test("compaction uses its own route and leaves pending primary markers, off and foreign models alone", async t => {
-  const { hooks, context, models } = await setup(t)
+  const { hooks, context, models } = await setup(t, { mode: "compat" })
   const output = (await context(direct))[3].text
   const messages = [{ role: "user", content: [attachment] }, { role: "tool", content: [tool("x")] }]
   for (const model of [direct, omni]) {
@@ -139,7 +141,7 @@ test("compaction uses its own route and leaves pending primary markers, off and 
   assert.match(event.frame, /QUJD/)
   const foreign = { ...direct, id: "other" }
   models.push(foreign)
-  const off = await setup(t, "ok", "2.5.1", "off")
+  const off = await setup(t, { mode: "off" })
   for (const [model, handler] of [[foreign, hooks], [direct, off.hooks]]) {
     const e = { model, sessionID: "s", messages }
     await handler.compaction(e)
@@ -157,9 +159,21 @@ test("attachment and tool positions can take different routes", () => {
   }
 })
 
+test("auto ignores the host version and reevaluates audio support on every request", async t => {
+  for (const app of [undefined, { version: "future-dev" }, { get version() { throw Error("version read") } }]) {
+    const { context, models } = await setup(t, { app })
+    assert.equal((await context(direct))[3], sound)
+    assert.match(await context(omni), /^gpt-senses:v1:/)
+    models[0] = { ...direct, capabilities: { input: ["image"] } }
+    assert.match((await context(direct))[3].text, /^gpt-senses:v1:/)
+  }
+})
+
 test("missing WebSocket hooks deactivate only Responses adaptation", async t => {
-  for (const status of ["missing", "fail"]) {
-    const { context } = await setup(t, status)
+  for (const ws of ["missing", "fail"]) {
+    const { context, models } = await setup(t, { ws })
+    assert.equal((await context(direct))[3], sound)
+    models[0] = { ...direct, capabilities: { input: ["image"] } }
     const value = await context(direct)
     assert.match(value[3].text, /WebSocket interception unavailable/)
     assert.equal(value[1].mime, "image/png")
@@ -167,14 +181,22 @@ test("missing WebSocket hooks deactivate only Responses adaptation", async t => 
   }
 })
 
-test("unknown patch allows registered WS only for explicit Responses compat", async t => {
-  const automatic = await setup(t, "ok", "2.5.2")
-  assert.match((await automatic.context(direct))[3].text, /unverified/)
-  for (const status of ["missing", "fail"]) {
-    const disabled = await setup(t, status, "2.5.2", "compat")
+test("missing SDK hooks deactivate only Chat adaptation and preserve images", async t => {
+  for (const sdk of ["missing", "fail"]) {
+    const { context } = await setup(t, { sdk })
+    const value = await context(omni)
+    assert.match(value[3].text, /SDK interception unavailable/)
+    assert.equal(value[1].mime, "image/png")
+    assert.equal((await context(direct))[3], sound)
+  }
+})
+
+test("explicit Responses compat requires a registered WS hook even with native audio", async t => {
+  for (const ws of ["missing", "fail"]) {
+    const disabled = await setup(t, { ws, mode: "compat" })
     assert.match((await disabled.context(direct))[3].text, /WebSocket interception unavailable/)
   }
-  const { hooks, context } = await setup(t, "ok", "2.5.2", "compat")
+  const { hooks, context } = await setup(t, { mode: "compat" })
   const output = (await context(direct))[3].text
   assert.match(output, /^gpt-senses:v1:/)
   const event = { model: direct, sessionID: "s", kind: "primary",
@@ -186,7 +208,7 @@ test("unknown patch allows registered WS only for explicit Responses compat", as
 
 test("expired, mismatched and reset markers never reach a transport", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
-  const { hooks, context, models } = await setup(t)
+  const { hooks, context, models } = await setup(t, { mode: "compat" })
   const sent = []
   const options = { fetch: (_, init) => sent.push(init.body) }
   hooks.sdk({ model: omni, options })

@@ -12,14 +12,15 @@ const omni = {
   ...direct, providerID: "opencode-omniroute", id: "cx/gpt-6.3-astra",
   settings: { baseURL: "http://localhost:9000/v1" }, package: "aisdk:@ai-sdk/openai-compatible",
 }
-const stable = "2.5.1", dev = "0.0.0-dev-1441"
+const sleev = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
+const legacy = { ...direct, capabilities: { input: ["image"] } }
 
 test("README installation options are accepted exactly as printed", () => {
   const examples = [...readFileSync(new URL("../README.md", import.meta.url), "utf8").matchAll(/```json\n([^`]+)```/g)]
   assert.equal(examples.length, 2)
   const [, entries] = examples.map(([, text]) => routes(JSON.parse(text).plugins[0].options))
-  assert.equal(route({ ...omni, providerID: "my-provider", id: direct.id }, "2.5.2", entries).audio, "compat")
-  assert.equal(route(omni, stable, entries), undefined)
+  assert.equal(route({ ...omni, providerID: "my-provider", id: direct.id }, entries).audio, "compat")
+  assert.equal(route(omni, entries), undefined)
 })
 
 test("overrides are exact, validated and reevaluated on a model switch", () => {
@@ -29,34 +30,33 @@ test("overrides are exact, validated and reevaluated on a model switch", () => {
     "test/cx/gpt-6.3-astra": { mode: "auto", profile: "chat" },
     "opencode-omniroute/cx/gpt-6.3-astra": { mode: "off" },
   } })
-  assert.equal(route(direct, dev, entries).audio, "compat")
-  assert.equal(route(omni, dev, entries), undefined)
-  assert.equal(route(custom, dev, entries).audio, "unavailable")
-  assert.equal(route({ ...custom, id: "another" }, dev, entries), undefined)
-  assert.equal(route(direct, stable, { "openai/gpt-6.3-astra": { mode: "native" } }).audio, "unavailable")
-  assert.throws(() => route({ ...custom, package: direct.package }, stable, entries), /Incompatible adapter/)
+  assert.equal(route(direct, entries).audio, "compat")
+  assert.equal(route(omni, entries), undefined)
+  assert.equal(route(custom, entries).audio, "unavailable")
+  assert.equal(route({ ...custom, id: "another" }, entries), undefined)
+  for (const model of [legacy, omni]) {
+    const native = { [`${model.providerID}/${model.id}`]: { mode: "native" } }
+    assert.equal(route(model, native).audio, "unavailable")
+  }
+  assert.throws(() => route({ ...custom, package: direct.package }, entries), /Incompatible adapter/)
   for (const config of [{ mode: "bad" }, { profile: "bad" }, { mod: "off" }]) {
     assert.throws(() => routes({ routes: { "test/model": config } }), /Invalid GPT Senses route/)
   }
 })
 
-test("exact builds, independent aliases and unknown WAV fallback", async () => {
-  for (const model of [direct, omni, { ...omni, id: "codex/gpt-6.3-astra" }]) {
-    assert.equal(route(model, "v2.5.1").attachment, "compat")
-    for (const build of ["2.5.2", "0.0.0-dev-1442", "0.0.0-dev-1468", "", undefined, "2.5.1+other"]) {
-      const selected = route(model, build)
-      assert.throws(() => requireMedia(selected, "audio"), /unverified/)
-      requireMedia(selected, "frames")
-      const data = Buffer.alloc(48)
-      data.write("WAVEfmt ", 8)
-      data.writeUInt32LE(32000, 28)
-      const part = { type: "media", media: { mediaType: "audio/wav", source: { type: "bytes", data } } }
-      const e = { messages: [{ role: "user", content: [part] }] }
-      await attachments(e, { selected })
-      assert.equal(e.messages[0].content.length, 1)
-      assert.match(e.messages[0].content[0].text, /media:.*unverified.*get_media_overview/)
-    }
-  }
+test("unverified connections keep WAV references and frames without sending audio", () => {
+  const api = { ...direct, settings: { baseURL: "https://api.openai.com/v1" } }
+  const selected = route(api, {}, { method: "key" })
+  assert.throws(() => requireMedia(selected, "audio"), /unverified/)
+  requireMedia(selected, "frames")
+  const data = Buffer.alloc(48)
+  data.write("WAVEfmt ", 8)
+  data.writeUInt32LE(32000, 28)
+  const part = { type: "media", media: { mediaType: "audio/wav", source: { type: "bytes", data } } }
+  const e = { messages: [{ role: "user", content: [part] }] }
+  attachments(e, { selected })
+  assert.equal(e.messages[0].content.length, 1)
+  assert.match(e.messages[0].content[0].text, /media:.*unverified.*get_media_overview/)
 })
 
 test("token sharing is not an API key, or an absent legacy modality", async () => {
@@ -67,7 +67,7 @@ test("token sharing is not an API key, or an absent legacy modality", async () =
   const method = await methodFor("oauth")
   for (const mode of ["native", "compat", "auto", "off"]) {
     const options = { "openai/gpt-6.3-astra": { mode } }
-    const selected = route(api, dev, options, { method })
+    const selected = route(api, options, { method })
     if (mode === "off") assert.equal(selected, undefined)
     else {
       assert.throws(() => requireMedia(selected, "audio"), /token sharing prohibits/)
@@ -76,11 +76,9 @@ test("token sharing is not an API key, or an absent legacy modality", async () =
     }
   }
   const native = { "openai/gpt-6.3-astra": { mode: "native" } }
-  assert.equal(route(api, dev, native, { method: await methodFor("key") }).audio, "native")
-  assert.equal(route(api, dev, {}, { method: "key" }).audio, "unavailable")
-  assert.equal(route(api, dev, native, { method: await methodFor("key", "oauth") }).audio, "unavailable")
-  assert.equal(route({ ...direct, capabilities: { input: ["image"] } }, stable).audio, "compat")
-  assert.equal(route({ ...direct, settings: { ...direct.settings, transport: "http" } }, stable).audio, "unavailable")
+  assert.equal(route(api, native, { method: await methodFor("key") }).audio, "native")
+  assert.equal(route(api, {}, { method: "key" }).audio, "unavailable")
+  assert.equal(route(api, native, { method: await methodFor("key", "oauth") }).audio, "unavailable")
 })
 
 test("the active OpenAI sign-in wins over other available methods and is resolved on each request", async () => {
@@ -95,7 +93,7 @@ test("the active OpenAI sign-in wins over other available methods and is resolve
       return active
     } },
   } }
-  const select = async () => route(api, dev, { "openai/gpt-6.3-astra": { mode: "native" } },
+  const select = async () => route(api, { "openai/gpt-6.3-astra": { mode: "native" } },
     { method: await connection(ctx, api) })
   assert.equal((await select()).audio, "native")
   active = oauth
@@ -107,34 +105,25 @@ test("the active OpenAI sign-in wins over other available methods and is resolve
   assert.equal(lists, 1)
 })
 
-test("dev-1467 follows the blind comparison only on its verified connections", () => {
-  const build = "v0.0.0-dev-1467"
-  const sleev = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
+test("auto uses the adapter, input capabilities and verified connection for each position", () => {
   const api = { ...direct, settings: { baseURL: "https://api.openai.com/v1" } }
   for (const [model, attachment, audio] of [
     [direct, "native", "native"], [sleev, "unavailable", "native"],
+    [legacy, "compat", "compat"], [{ ...sleev, capabilities: legacy.capabilities }, "unavailable", "compat"],
     [omni, "compat", "compat"], [{ ...omni, id: "codex/gpt-6.3-astra" }, "compat", "compat"],
   ]) {
-    const selected = route(model, build)
-    assert.deepEqual([selected.attachment, selected.audio], [attachment, audio])
+    const selected = route(model)
+    assert.deepEqual([selected.attachment, selected.audio, selected.frames], [attachment, audio, true])
   }
   for (const method of ["oauth", "key", undefined]) {
-    assert.equal(route(api, build, {}, { method }).audio, "unavailable")
+    assert.equal(route(api, {}, { method }).audio, "unavailable")
   }
-  assert.equal(route({ ...sleev, headers: {} }, build), undefined)
+  assert.equal(route({ ...sleev, headers: {} }), undefined)
 })
 
-test("native support is specific to adapter, build, modality and origin", () => {
-  for (const [model, build, audio, attachment = audio] of [
-    [direct, stable, "compat"], [direct, dev, "native"], [omni, stable, "compat"], [omni, dev, "compat"],
-    [{ ...omni, id: "codex/gpt-6.3-astra" }, dev, "compat"],
-    [{ ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }, dev, "native", "unavailable"],
-    [{ ...direct, capabilities: { input: ["image"] } }, dev, "unavailable"],
-    [direct, "unknown", "unavailable"],
-  ]) {
-    const r = route(model, build)
-    assert.deepEqual([r.audio, r.attachment, r.frames], [audio, attachment, true])
-  }
+test("auto does not transfer support to another transport, adapter or origin", () => {
+  assert.equal(route({ ...direct, settings: { ...direct.settings, transport: "http" } }).audio, "unavailable")
+  assert.equal(route({ ...omni, settings: { ...omni.settings, transport: "websocket" } }).audio, "unavailable")
   for (const edit of [{ package: omni.package }, { providerID: "test" }, { id: "other" },
-    { settings: { baseURL: "https://example.org" } }]) assert.equal(route({ ...direct, ...edit }, stable), undefined)
+    { settings: { baseURL: "https://example.org" } }]) assert.equal(route({ ...direct, ...edit }), undefined)
 })

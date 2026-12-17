@@ -38,26 +38,6 @@ export function routes(options = {}) {
   return entries
 }
 
-// Entries are [user WAV, tool WAV]. Do not extend these rows by semver.
-const verified = {
-  "2.5.1": {
-    responses: ["compat", "compat"], sleev: ["unavailable", "compat"],
-    cx: ["compat", "compat"], codex: ["compat", "compat"],
-  },
-  "0.0.0-dev-1441": {
-    responses: ["native", "native"], sleev: ["unavailable", "native"],
-    cx: ["compat", "compat"], codex: ["compat", "compat"],
-  },
-  "0.0.0-dev-1467": {
-    responses: ["native", "native"], sleev: ["unavailable", "native"],
-    cx: ["compat", "compat"], codex: ["compat", "compat"],
-  },
-}
-
-export function verifiedWebSocket(version) {
-  return !!verified[version?.replace(/^v/, "")]?.responses
-}
-
 export async function connection(ctx, model) {
   if (detect(model) !== "api") return
   const method = c => c?.type === "env" ? "key" : c?.method
@@ -74,7 +54,7 @@ export async function connection(ctx, model) {
   }
 }
 
-export function route(model, version, entries = {}, { ws = true, method } = {}) {
+export function route(model, entries = {}, { ws = true, sdk = true, method } = {}) {
   const key = `${model.providerID}/${model.id}`
   const detected = detect(model)
   const { mode = "auto", profile = detected === "api" ? "responses" : detected } = entries[key] ?? {}
@@ -86,32 +66,28 @@ export function route(model, version, entries = {}, { ws = true, method } = {}) 
     if (entries[key]) throw Error(`Incompatible adapter for ${key}: ${profile} requires ${adapters[protocol]}`)
     return
   }
-  const build = version?.replace(/^v/, "")
   const input = model.capabilities?.input ?? []
   const transport = model.settings?.transport
   const via = detected === "api" ? (method === "oauth" ? "token-sharing" : method === "key" ? "key" : "unknown")
     : detected === "chat" ? model.id.split("/")[0] : detected ?? "custom"
-  const evidence = detected === profile && verified[build]?.[via]
-  let [attachment, audio] = mode === "auto" && evidence ? evidence : [mode, mode]
+  // The Chat adapter drops WAV even when the model advertises audio.
+  const native = protocol === "responses" && input.includes("audio")
+  const audio = mode === "auto" ? (native ? "native" : "compat") : mode
   let reason
   if (via === "token-sharing") reason = "ChatGPT token sharing prohibits audio input."
   else if (via === "unknown") reason = "OpenAI connection type unconfirmed. Check the active sign-in."
-  else if (mode === "auto" && !evidence) reason = "Audio delivery unverified for this build or connection."
+  else if (mode === "auto" && detected !== profile) reason = "Audio delivery unverified for this connection."
   else if (protocol === "chat" && transport === "websocket") reason = "Chat requires SDK HTTP transport."
   else if (protocol === "responses" && transport === "http" && (mode === "auto" || mode === "compat"))
     reason = "This route requires Responses over WebSocket."
-  else if (protocol === "responses" && !ws && [audio, attachment].includes("compat"))
-    reason = "WebSocket interception unavailable. Check the OpenCode build."
-  else if (mode === "native" && (build === "2.5.1" || protocol === "chat"))
-    reason = "Native audio unsupported by this adapter or build. Check compat mode."
-  if (reason) audio = attachment = "unavailable"
-  if (!input.includes("audio")) {
-    if (attachment === "native") attachment = "unavailable"
-    if (audio === "native") {
-      audio = "unavailable"
-      reason = "Native audio input not declared. Check the selected model."
-    }
-  }
-  if (profile === "sleev" || detected === "sleev") attachment = "unavailable"
-  return { protocol, via, audio, attachment, frames: input.includes("image"), reason }
+  else if (audio === "native" && !native) reason = protocol === "chat"
+    ? "Native audio unsupported by this adapter. Check compat mode."
+    : "Native audio input not declared. Check the selected model."
+  else if (audio === "compat" && protocol === "responses" && !ws)
+    reason = "WebSocket interception unavailable. Check the OpenCode WebSocket hook."
+  else if (audio === "compat" && protocol === "chat" && !sdk)
+    reason = "Chat SDK interception unavailable. Check the OpenCode SDK hook."
+  const delivery = reason ? "unavailable" : audio
+  const attachment = profile === "sleev" || detected === "sleev" ? "unavailable" : delivery
+  return { protocol, via, audio: delivery, attachment, frames: input.includes("image"), reason }
 }
