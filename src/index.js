@@ -10,6 +10,13 @@ function endpoint(model) {
   return url && url.origin + url.pathname
 }
 
+function chatTarget(state, url, body) {
+  const target = URL.parse(url)
+  return target && target.origin + target.pathname.replace(/\/$/, "") ===
+    state.endpoint?.replace(/\/$/, "") + "/chat/completions" &&
+    body.model === state.modelID && Array.isArray(body.messages)
+}
+
 export default {
   id: "opencode-gpt-senses",
   async setup(ctx) {
@@ -17,8 +24,8 @@ export default {
     const pending = new Map()
     const schedule = pool()
     const signer = markers()
-    let ws = false, sdk = false
-    const choose = (model, method) => route(model, entries, { method, ws, sdk })
+    let ws = false, sdk = false, http = false
+    const choose = (model, method) => route(model, entries, { method, ws, sdk, http })
     const match = (a, b) => a.providerID === b.providerID && a.id === b.id
     const scope = await register(ctx, async (state, kind, input, call, operation) => {
       return withSource(ctx, call, state.sources, input.source, (file, job, fingerprint) =>
@@ -31,7 +38,7 @@ export default {
     }
     function current(id, model, protocol) {
       const state = pending.get(id)
-      if (state && state.until > Date.now() && state.protocol === protocol && match(state.model, model)) return state
+      if (state && state.until > Date.now() && (!protocol || state.protocol === protocol) && match(state.model, model)) return state
     }
     async function resolve(ref) {
       const { data } = await ctx.model.list()
@@ -50,10 +57,10 @@ export default {
       const current = scope(e, selected)
       if (!current) return
       attachments(e, current)
-      const fullBudget = selected.audio === "native" && !ws
-      const refs = prepare(e, { ...selected, endpoint: endpoint(model), fullBudget }, signer)
-      const state = { model: e.model, refs, protocol: selected.protocol, via: selected.via,
-        endpoint: endpoint(model), until: Date.now() + 120000 }
+      const fullBudget = selected.audio === "native" && (!ws || !http)
+      const state = { model: e.model, modelID: model.modelID ?? model.id, protocol: selected.protocol,
+        driver: selected.driver, via: selected.via, endpoint: endpoint(model), until: Date.now() + 120000 }
+      state.refs = prepare(e, { ...selected, endpoint: state.endpoint, modelID: state.modelID, fullBudget }, signer)
       clear(e.sessionID)
       pending.set(e.sessionID, state)
       state.timer = setTimeout(() => clear(e.sessionID), 120000).unref()
@@ -74,25 +81,35 @@ export default {
     } catch {
       // Other transports and local operations do not require this experimental hook.
     }
-    await ctx.session.hook("http.request", async e => {
+    async function onRequest(e) {
       if (e.request.method !== "POST") return
-      const state = e.kind === "primary" && current(e.sessionID, e.model, "responses")
+      const state = e.kind === "primary" && current(e.sessionID, e.model)
       const text = await e.request.clone().text()
+      if (!text.includes("gpt-senses:") && !text.includes("input_audio")) return
+      let output = text
       try {
-        signer.check(text)
+        if (state && (state.protocol === "responses" || state.driver === "http") && text.trimStart().startsWith("{")) {
+          const body = JSON.parse(text)
+          const restored = state.driver === "http" && chatTarget(state, e.request.url, body) && chat(body, state.refs)
+          if (budget(body) || restored) output = JSON.stringify(body)
+        }
+        signer.check(output)
       } catch {
-        e.response = new Response("GPT Senses: cannot restore audio over HTTP. Use Responses over WebSocket or request frames only.", { status: 400 })
+        e.response = new Response("GPT Senses: cannot safely deliver audio. Check the Chat endpoint, model, session and audio size. Use WebSocket for Responses or request frames only.", { status: 400 })
         return
       }
-      if (state && text.includes("input_audio")) {
-        const body = JSON.parse(text)
-        if (budget(body)) {
-          const headers = new Headers(e.request.headers)
-          headers.delete("content-length")
-          e.request = new Request(e.request, { headers, body: JSON.stringify(body) })
-        }
+      if (output !== text) {
+        const headers = new Headers(e.request.headers)
+        headers.delete("content-length")
+        e.request = new Request(e.request, { headers, body: output })
       }
-    })
+    }
+    try {
+      const hook = await ctx.session.hook("http.request", onRequest)
+      http = typeof hook?.dispose === "function"
+    } catch {
+      // Built-in Chat adaptation needs this hook; SDK Chat does not.
+    }
 
     function wrapChat(e) {
       const selected = choose(e.model)
@@ -102,7 +119,8 @@ export default {
         if (!text || (!text.includes("gpt-senses:") && !text.includes("input_audio"))) return send(url, init)
         const session = new Headers(init.headers).get("x-opencode-session-id")
         const state = current(session, e.model, "chat")
-        if (state && selected?.via === state.via && endpoint(e.model) === state.endpoint) {
+        if (state?.driver === "sdk" && selected?.driver === "sdk" && selected.via === state.via &&
+            endpoint(e.model) === state.endpoint && (e.model.modelID ?? e.model.id) === state.modelID) {
           const body = JSON.parse(text)
           if (Array.isArray(body.messages)) {
             const restored = chat(body, state.refs)

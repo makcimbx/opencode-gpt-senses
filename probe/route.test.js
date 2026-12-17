@@ -41,16 +41,53 @@ test("Astra aliases use the last model segment, while overrides use the entire r
   }
 })
 
-test("aliases still need a matching endpoint and adapter", () => {
+test("Astra on an unverified endpoint retains metadata and supported frames", () => {
   const alias = { providerID: "custom", id: "team/gpt-6.3-astra" }
   assert.equal(route({ ...direct, ...alias }).audio, "native")
   assert.equal(route({ ...sleev, ...alias }).attachment, "unavailable")
   assert.equal(route({ ...omni, ...alias, headers: sleev.headers }).protocol, "chat")
-  for (const baseURL of ["https://example.org/v1", "http://localhost:9000/v2", "file://localhost/v1", "invalid"]) {
+  for (const baseURL of ["https://example.org/v1", "http://localhost:9000/v2", undefined]) {
+    const selected = route({ ...omni, ...alias, settings: { baseURL } })
+    requireMedia(selected, "frames")
+    assert.throws(() => requireMedia(selected, "both"), /unverified/)
+    assert.equal(selected.attachment, "unavailable")
+  }
+  for (const baseURL of ["file://localhost/v1", "invalid"]) {
     assert.equal(route({ ...omni, ...alias, settings: { baseURL } }), undefined)
   }
-  assert.equal(route({ ...omni, ...alias, package: direct.package }), undefined)
+  assert.equal(route({ ...omni, ...alias, package: direct.package }).audio, "unavailable")
   assert.equal(route({ ...omni, ...alias, settings: { ...omni.settings, transport: "websocket" } }).audio, "unavailable")
+})
+
+test("Chat drivers select their own hook even with audio declared and a local model name", () => {
+  const model = { ...omni, id: "local", modelID: "codex/gpt-6.3-astra", settings: { baseURL: "http://[::1]:8000/proxy/v1/" } }
+  const off = { "opencode-omniroute/local": { mode: "off" } }
+  for (const name of ["openai-compatible", "openai/chat"]) {
+    const builtin = { ...model, package: `@opencode/ai/providers/${name}` }
+    assert.equal(route(builtin, off), undefined)
+    assert.equal(route(builtin, {}, { sdk: false, ws: false }).audio, "compat")
+    assert.match(route(builtin, {}, { http: false }).reason, /http.request/)
+    assert.match(route(builtin, { "opencode-omniroute/local": { mode: "native" } }).reason, /Native audio unsupported/)
+  }
+  assert.equal(route(model, {}, { http: false }).audio, "compat")
+  assert.equal(route({ ...model, modelID: "other" }), undefined)
+  assert.equal(route({ ...sleev, headers: { "Sleeve-Provider": "codex" } }).via, "sleev")
+})
+
+test("a custom adapter needs an exact package, route and explicit delivery mode", () => {
+  const model = { ...omni, package: "custom/chat", settings: { baseURL: "https://example.org/proxy" } }
+  const config = { profile: "chat", adapter: model.package }
+  const entries = options => routes({ routes: { "opencode-omniroute/cx/gpt-6.3-astra": options } })
+  const enabled = entries({ ...config, mode: "compat" })
+  assert.match(route(model).reason, /Unknown media adapter/)
+  assert.equal(route(model, entries(config)).audio, "unavailable")
+  assert.equal(route(model, enabled).audio, "compat")
+  assert.equal(route(model, enabled, { http: false }).audio, "unavailable")
+  assert.equal(route({ ...model, providerID: "other" }, enabled).audio, "unavailable")
+  assert.throws(() => route(omni, enabled), /Incompatible adapter/)
+  assert.throws(() => route(omni, entries({ profile: "responses", adapter: omni.package })), /Incompatible adapter/)
+  assert.throws(() => entries({ adapter: "custom/chat" }), /Invalid GPT Senses route/)
+  assert.throws(() => entries({ profile: "chat", adapter: " " }), /Invalid GPT Senses route/)
 })
 
 test("overrides are exact, validated and reevaluated on a model switch", () => {
@@ -156,12 +193,13 @@ test("auto uses the adapter, input capabilities and verified connection for each
   for (const method of ["oauth", "key", undefined]) {
     assert.equal(route(api, {}, { method }).audio, "unavailable")
   }
-  assert.equal(route({ ...sleev, headers: {} }), undefined)
+  assert.equal(route({ ...sleev, headers: {} }).audio, "unavailable")
 })
 
 test("auto does not transfer support to another transport, adapter or origin", () => {
   assert.equal(route({ ...direct, settings: { ...direct.settings, transport: "http" } }).audio, "unavailable")
   assert.equal(route({ ...omni, settings: { ...omni.settings, transport: "websocket" } }).audio, "unavailable")
-  for (const edit of [{ package: omni.package }, { id: "other" },
-    { settings: { baseURL: "https://example.org" } }]) assert.equal(route({ ...direct, ...edit }), undefined)
+  assert.equal(route({ ...direct, id: "other" }), undefined)
+  for (const edit of [{ package: omni.package }, { package: "@opencode/ai/providers/openai-compatible/responses" },
+    { settings: { baseURL: "https://example.org" } }]) assert.equal(route({ ...direct, ...edit }).audio, "unavailable")
 })

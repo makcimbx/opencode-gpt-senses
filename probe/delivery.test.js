@@ -72,16 +72,18 @@ const direct = { providerID: "openai", id: "gpt-6.3-astra", package: "@opencode/
 const omni = { ...direct, providerID: "opencode-omniroute", id: "cx/gpt-6.3-astra",
   settings: { baseURL: "http://localhost:9000/v1" }, package: "aisdk:@ai-sdk/openai-compatible" }
 
-async function setup(t, { ws, sdk, mode = "auto", app } = {}) {
+const builtin = { ...omni, id: "local", modelID: omni.id, package: "@opencode/ai/providers/openai-compatible" }
+
+async function setup(t, { ws, sdk, http, mode = "auto", app } = {}) {
   const hooks = {}
   const register = { hook(name, fn) {
-    const status = name === "experimental.ws.send" ? ws : name === "sdk" ? sdk : undefined
+    const status = { "experimental.ws.send": ws, sdk, "http.request": http }[name]
     if (status === "fail") throw Error("not supported")
     if (status === "missing") return
     hooks[name] = fn
     return { dispose() {} }
   } }
-  const models = [direct, omni]
+  const models = [direct, omni, builtin]
   const close = await plugin.setup({
     app, model: { list: () => ({ data: models }) }, session: register, aisdk: register,
     options: { routes: { "openai/gpt-6.3-astra": { mode } } },
@@ -181,14 +183,84 @@ test("missing WebSocket hooks deactivate only Responses adaptation", async t => 
   }
 })
 
-test("missing SDK hooks deactivate only Chat adaptation and preserve images", async t => {
+test("missing SDK hooks deactivate only SDK Chat adaptation and preserve images", async t => {
   for (const sdk of ["missing", "fail"]) {
     const { context } = await setup(t, { sdk })
     const value = await context(omni)
     assert.match(value[3].text, /SDK interception unavailable/)
     assert.equal(value[1].mime, "image/png")
+    assert.match(await context(builtin), /^gpt-senses:v1:/)
     assert.equal((await context(direct))[3], sound)
   }
+})
+
+test("missing HTTP hooks leave SDK Chat, Responses and built-in frames available", async t => {
+  for (const http of ["missing", "fail"]) {
+    const { context } = await setup(t, { http })
+    const value = await context(builtin)
+    assert.match(value[3].text, /HTTP interception unavailable/)
+    assert.equal(value[1].mime, "image/png")
+    assert.match(await context(omni), /^gpt-senses:v1:/)
+    assert.equal((await context(direct))[3], sound)
+  }
+})
+
+test("built-in Chat only restores a primary POST to the selected endpoint, model, session and call", async t => {
+  const { hooks, models, context } = await setup(t, { sdk: "missing", ws: "missing" })
+  const model = { providerID: builtin.providerID, id: builtin.id }
+  const key = await context(model)
+  const target = `${builtin.settings.baseURL}/chat/completions`
+  async function send({ url = target, id = builtin.modelID, call = "id", content = key, ...scope } = {}) {
+    const body = JSON.stringify({ model: id, messages: [{ role: "tool", tool_call_id: call, content }] })
+    const request = new Request(url, { method: "POST", body,
+      headers: { "content-length": String(body.length), "x-test": "preserved" } })
+    const e = { kind: "primary", sessionID: "s", model, request, ...scope }
+    await hooks["http.request"](e)
+    return { ...e, original: request }
+  }
+  const plain = await send({ content: "ordinary text mentioning input_audio" })
+  assert.equal(plain.request, plain.original)
+  assert.equal(plain.response, undefined)
+  const sent = await send({ url: target + "?stream=true" })
+  assert.equal(sent.response, undefined)
+  assert.equal(sent.request.headers.get("x-test"), "preserved")
+  assert.equal(sent.request.headers.has("content-length"), false)
+  const text = await sent.request.text()
+  assert.match(text, /input_audio.*QUJD/)
+  assert.doesNotMatch(text, /gpt-senses:/)
+  for (const change of [{ url: target.replace("9000", "9001") }, { url: target.replace("/v1/", "/v2/") },
+    { url: target + "/other" }, { id: model.id }, { call: "other" }, { kind: "summary" },
+    { model: { ...model, providerID: "other" } }, { model: omni }, { sessionID: "other" }]) {
+    const blocked = await send(change)
+    assert.equal(blocked.response.status, 400)
+    assert.equal(blocked.request, blocked.original)
+  }
+  models[2] = { ...builtin, modelID: direct.id }
+  assert.notEqual(await context(model), key)
+  assert.equal((await send({ id: direct.id })).response.status, 400)
+})
+
+test("joined Chat attachment text preserves order and rejects duplicate or copied markers", () => {
+  const messages = [{ role: "user", content: [attachment, attachment] }]
+  const refs = prepare({ messages }, "chat")
+  const [a, b] = refs.keys()
+  const joined = `left${a}middle${b}right`
+  const body = content => ({ messages: [{ role: "user", content }] })
+  for (const content of [joined, [{ type: "text", text: joined }]]) {
+    const request = body(content)
+    assert.equal(chat(request, refs), 2)
+    assert.deepEqual(request.messages[0].content.map(p => p.text ?? p.input_audio.data),
+      ["left", "REVG", "middle", "REVG", "right"])
+    assert.equal(chat(request, refs), 0)
+  }
+  assert.throws(() => chat(body(a + a), refs), /Unexpected/)
+  const copied = prepare({ messages: [...messages, { role: "user", content: [
+    { type: "text", text: "prefix" + a.slice(0, 40) }, { type: "text", text: a.slice(40) + "suffix" },
+  ] }] }, "chat")
+  assert.equal(chat(body(`prefix${a}suffix`), copied), 0)
+  const toolRefs = prepare({ messages: [{ role: "tool", content: [tool("id")] }] }, "chat")
+  const [toolKey] = toolRefs.keys()
+  assert.throws(() => chat(body(`prefix${toolKey}`), toolRefs), /Unexpected/)
 })
 
 test("explicit Responses compat requires a registered WS hook even with native audio", async t => {

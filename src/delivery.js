@@ -23,6 +23,8 @@ export async function diagnose(response) {
   }
 }
 
+const marker = /gpt-senses:v1:([a-f0-9]{64}):([a-f0-9]{64})/g
+
 export function markers() {
   const key = randomBytes(32)
   const sign = id => createHmac("sha256", key).update(id).digest("hex")
@@ -32,7 +34,7 @@ export function markers() {
       return `gpt-senses:v1:${id}:${sign(id)}`
     },
     check(text) {
-      for (const [, id, signature] of text.matchAll(/gpt-senses:v1:([a-f0-9]{64}):([a-f0-9]{64})/g)) {
+      for (const [, id, signature] of text.matchAll(marker)) {
         if (sign(id) === signature) throw Error("Unresolved GPT Senses media marker. Check the route and request the segment again.")
       }
     },
@@ -53,10 +55,14 @@ export function prepare(event, selected = "responses", signer = probeMarkers) {
   if (typeof selected === "string") selected = { protocol: selected, audio: "compat", attachment: "compat" }
   const { protocol, via, audio, attachment } = selected
   const refs = new Map()
-  const textParts = new Set(event.messages.flatMap(m => m.role === "user"
-    ? m.content.filter(p => p.type === "text").map(p => p.text) : []))
+  const textParts = new Set()
+  for (const message of event.messages) {
+    if (message.role !== "user") continue
+    const text = message.content.filter(p => p.type === "text").map(p => p.text).join("")
+    for (const [key] of text.matchAll(marker)) textParts.add(key)
+  }
   function add(message, call, index, ref, data) {
-    const binding = [event.sessionID, event.model?.providerID, event.model?.id, protocol, via,
+    const binding = [event.sessionID, event.model?.providerID, event.model?.id, selected.modelID, protocol, via, selected.driver,
       selected.endpoint, message, call, index]
     let text = signer.make(binding, data)
     while (textParts.has(text)) {
@@ -193,16 +199,30 @@ export function chat(body, refs) {
     seen.add(key)
     return ref
   }
+  // OpenCode's built-in Chat driver concatenates adjacent text parts. Only
+  // split at signed attachment markers issued for this exact request.
+  function restore(part) {
+    if (part.type !== "text" || !part.text?.includes("gpt-senses:")) return [part]
+    const parts = []
+    let start = 0
+    for (const match of part.text.matchAll(marker)) {
+      const ref = get(match[0])
+      if (!ref) continue
+      if (match.index > start) parts.push({ ...part, text: part.text.slice(start, match.index) })
+      parts.push(chatAudio(ref.url))
+      start = match.index + match[0].length
+    }
+    if (start < part.text.length) parts.push({ ...part, text: part.text.slice(start) })
+    return parts
+  }
   for (const [i, m] of body.messages.entries()) {
     messages.push(m)
-    if (m.role === "user" && typeof m.content === "string" && refs.has(m.content)) {
-      m.content = [{ type: "text", text: m.content }]
-    }
-    if (m.role === "user" && Array.isArray(m.content)) {
-      m.content = m.content.map(p => {
-        const ref = p.type === "text" && get(p.text)
-        return ref ? chatAudio(ref.url) : p
-      })
+    if (m.role === "user" && refs.size) {
+      if (typeof m.content === "string") {
+        const before = seen.size
+        const parts = restore({ type: "text", text: m.content })
+        if (seen.size > before) m.content = parts
+      } else if (Array.isArray(m.content)) m.content = m.content.flatMap(restore)
     }
     if (m.role !== "tool") continue
     const ref = get(m.content, m.tool_call_id)
