@@ -228,6 +228,14 @@ test("built-in Chat only restores a primary POST to the selected endpoint, model
   const text = await sent.request.text()
   assert.match(text, /input_audio.*QUJD/)
   assert.doesNotMatch(text, /gpt-senses:/)
+  const wrapped = `<sleev-id-m0123>${key}</sleev-id-m0123>`
+  const restored = await send({ content: wrapped })
+  assert.equal(restored.response, undefined)
+  const { messages } = await restored.request.json()
+  assert.match(messages[0].content, /^<sleev-id-m0123>Media attached.*<\/sleev-id-m0123>$/)
+  assert.equal(messages[1].content.at(-1).input_audio.data, "QUJD")
+  assert.equal((await send({ content: wrapped, call: "other" })).response.status, 400)
+  assert.equal((await send({ content: wrapped.repeat(2) })).response.status, 400)
   for (const change of [{ url: target.replace("9000", "9001") }, { url: target.replace("/v1/", "/v2/") },
     { url: target + "/other" }, { id: model.id }, { call: "other" }, { kind: "summary" },
     { model: { ...model, providerID: "other" } }, { model: omni }, { sessionID: "other" }]) {
@@ -261,6 +269,41 @@ test("joined Chat attachment text preserves order and rejects duplicate or copie
   const toolRefs = prepare({ messages: [{ role: "tool", content: [tool("id")] }] }, "chat")
   const [toolKey] = toolRefs.keys()
   assert.throws(() => chat(body(`prefix${toolKey}`), toolRefs), /Unexpected/)
+})
+
+test("wrapped Chat tool results keep their text and restore only the original call once", () => {
+  const refs = prepare({ messages: [{ role: "tool", content: [tool("id")] }] }, "chat")
+  const [key] = refs.keys()
+  const wrap = text => `<sleev-id-m0123>\n${text}\n</sleev-id-m0123>`
+  const request = (content, id = "id") => ({ messages: [{ role: "tool", tool_call_id: id, content }] })
+  for (const array of [false, true]) {
+    const format = text => array ? [{ type: "text", text }] : text
+    const body = request(format(wrap(key)))
+    assert.equal(chat(body, refs), 1)
+    assert.deepEqual(body.messages[0].content, format(wrap("Media attached in the following user message.")))
+    assert.deepEqual(body.messages[1].content.map(p => p.type), ["text", "text", "image_url", "text", "input_audio"])
+    assert.equal(chat(body, refs), 0)
+    assert.throws(() => chat(request(format(wrap(key)), "other"), refs), /Unexpected/)
+    assert.throws(() => chat(request(format(wrap(key + key))), refs), /Unexpected/)
+  }
+  const ordinary = request(wrap(key.slice(0, -1)))
+  assert.equal(chat(ordinary, refs), 0)
+  assert.equal(ordinary.messages[0].content, wrap(key.slice(0, -1)))
+})
+
+test("Responses restores wrapped tool and attachment markers in place without crossing roles", () => {
+  const refs = prepare({ messages: [{ role: "user", content: [attachment] },
+    { role: "tool", content: [tool("id")] }] })
+  const [user, result] = refs.keys()
+  const output = text => ({ type: "function_call_output", call_id: "id", output: `<sleev-id-m1>${text}</sleev-id-m1>` })
+  const body = { input: [{ role: "user", content: [{ type: "input_text", text: `before${user}after` }] }, output(result)] }
+  assert.equal(responses(body, refs), 2)
+  assert.deepEqual(body.input[0].content.map(p => p.text ?? p.audio_url), ["before", "data:audio/wav;base64,REVG", "after"])
+  assert.deepEqual(body.input[1].output.map(p => p.text ?? p.audio_url), ["<sleev-id-m1>", sound.uri, "</sleev-id-m1>"])
+  assert.equal(responses(body, refs), 0)
+  assert.throws(() => responses({ input: [output(user)] }, refs), /Unexpected/)
+  assert.throws(() => responses({ input: [output(result + result)] }, refs), /Unexpected/)
+  assert.throws(() => responses({ input: [{ ...output(result), call_id: "other" }] }, refs), /Unexpected/)
 })
 
 test("explicit Responses compat requires a registered WS hook even with native audio", async t => {

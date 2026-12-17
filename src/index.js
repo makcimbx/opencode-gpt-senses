@@ -24,6 +24,14 @@ export default {
     const pending = new Map()
     const schedule = pool()
     const signer = markers()
+    // Closed vocabulary only: no identifiers, request data, URLs or headers.
+    function report(message) {
+      if (ctx.options?.diagnostics === true) console.warn(`GPT Senses: delivery ${message}`)
+    }
+    function checked(driver, text, restored) {
+      signer.check(text)
+      if (restored) report(`hook=${driver} restored=${restored}`)
+    }
     let ws = false, sdk = false, http = false
     const choose = (model, method) => route(model, entries, { method, ws, sdk, http })
     const match = (a, b) => a.providerID === b.providerID && a.id === b.id
@@ -61,6 +69,7 @@ export default {
       const state = { model: e.model, modelID: model.modelID ?? model.id, protocol: selected.protocol,
         driver: selected.driver, via: selected.via, endpoint: endpoint(model), until: Date.now() + 120000 }
       state.refs = prepare(e, { ...selected, endpoint: state.endpoint, modelID: state.modelID, fullBudget }, signer)
+      if (state.refs.size) report(`driver=${state.driver} prepared=${state.refs.size}`)
       clear(e.sessionID)
       pending.set(e.sessionID, state)
       state.timer = setTimeout(() => clear(e.sessionID), 120000).unref()
@@ -70,12 +79,13 @@ export default {
     try {
       const hook = await ctx.session.hook("experimental.ws.send", e => {
         const state = e.kind === "primary" && current(e.sessionID, e.model, "responses")
+        let restored = 0
         if (state && (e.frame.includes("gpt-senses:") || e.frame.includes("input_audio"))) {
           const body = JSON.parse(e.frame)
-          const restored = responses(body, state.refs)
+          restored = responses(body, state.refs)
           if (budget(body) || restored) e.frame = JSON.stringify(body)
         }
-        signer.check(e.frame)
+        checked("ws", e.frame, restored)
       })
       ws = typeof hook?.dispose === "function"
     } catch {
@@ -87,14 +97,16 @@ export default {
       const text = await e.request.clone().text()
       if (!text.includes("gpt-senses:") && !text.includes("input_audio")) return
       let output = text
+      let restored = 0
       try {
         if (state && (state.protocol === "responses" || state.driver === "http") && text.trimStart().startsWith("{")) {
           const body = JSON.parse(text)
-          const restored = state.driver === "http" && chatTarget(state, e.request.url, body) && chat(body, state.refs)
+          if (state.driver === "http" && chatTarget(state, e.request.url, body)) restored = chat(body, state.refs)
           if (budget(body) || restored) output = JSON.stringify(body)
         }
-        signer.check(output)
+        checked("http", output, restored)
       } catch {
+        report("hook=http blocked")
         e.response = new Response("GPT Senses: cannot safely deliver audio. Check the Chat endpoint, model, session and audio size. Use WebSocket for Responses or request frames only.", { status: 400 })
         return
       }
@@ -119,15 +131,16 @@ export default {
         if (!text || (!text.includes("gpt-senses:") && !text.includes("input_audio"))) return send(url, init)
         const session = new Headers(init.headers).get("x-opencode-session-id")
         const state = current(session, e.model, "chat")
+        let restored = 0
         if (state?.driver === "sdk" && selected?.driver === "sdk" && selected.via === state.via &&
             endpoint(e.model) === state.endpoint && (e.model.modelID ?? e.model.id) === state.modelID) {
           const body = JSON.parse(text)
           if (Array.isArray(body.messages)) {
-            const restored = chat(body, state.refs)
+            restored = chat(body, state.refs)
             if (budget(body) || restored) init = { ...init, body: JSON.stringify(body) }
           }
         }
-        signer.check(init.body)
+        checked("sdk", init.body, restored)
         const result = await send(url, init)
         if (state && init.body.includes('"input_audio"')) await diagnose(result)
         return result

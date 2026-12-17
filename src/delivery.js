@@ -188,46 +188,61 @@ function chatAudio(url) {
   return { type: "input_audio", input_audio: { data: url.slice(url.indexOf(",") + 1), format: "wav" } }
 }
 
-export function chat(body, refs) {
-  const messages = []
+// Serializers may join text parts or wrap a result in tags. Match only
+// references issued for this request, in their original role and tool call.
+function references(refs) {
   const seen = new Set()
-  let pending = []
   function get(key, call) {
     const ref = refs.get(key)
     if (!ref) return
-    if (ref.call !== call || seen.has(key)) throw Error("Unexpected audio reference in Chat")
+    if (call === null || ref.call !== call || seen.has(key)) throw Error("Unexpected audio reference")
     seen.add(key)
     return ref
   }
-  // OpenCode's built-in Chat driver concatenates adjacent text parts. Only
-  // split at signed attachment markers issued for this exact request.
+  return { seen, get }
+}
+
+function inline(content, type, resolve) {
   function restore(part) {
-    if (part.type !== "text" || !part.text?.includes("gpt-senses:")) return [part]
+    if (part.type !== type || !part.text?.includes("gpt-senses:")) return [part]
     const parts = []
     let start = 0
     for (const match of part.text.matchAll(marker)) {
-      const ref = get(match[0])
-      if (!ref) continue
+      const audio = resolve(match[0])
+      if (!audio) continue
       if (match.index > start) parts.push({ ...part, text: part.text.slice(start, match.index) })
-      parts.push(chatAudio(ref.url))
+      parts.push(audio)
       start = match.index + match[0].length
     }
+    if (!start) return [part]
     if (start < part.text.length) parts.push({ ...part, text: part.text.slice(start) })
     return parts
   }
+  if (typeof content === "string") {
+    const part = { type, text: content }
+    const parts = restore(part)
+    return parts[0] === part ? content : parts
+  }
+  return Array.isArray(content) ? content.flatMap(restore) : content
+}
+
+export function chat(body, refs) {
+  if (!refs.size) return 0
+  const messages = []
+  const { seen, get } = references(refs)
+  let pending = []
   for (const [i, m] of body.messages.entries()) {
     messages.push(m)
-    if (m.role === "user" && refs.size) {
-      if (typeof m.content === "string") {
-        const before = seen.size
-        const parts = restore({ type: "text", text: m.content })
-        if (seen.size > before) m.content = parts
-      } else if (Array.isArray(m.content)) m.content = m.content.flatMap(restore)
+    if (m.role === "user") {
+      m.content = inline(m.content, "text", key => {
+        const ref = get(key)
+        return ref && chatAudio(ref.url)
+      })
     }
     if (m.role !== "tool") continue
-    const ref = get(m.content, m.tool_call_id)
-    if (ref) {
-      m.content = "Media attached in the following user message."
+    const restore = text => text.replace(marker, key => {
+      const ref = get(key, m.tool_call_id ?? null)
+      if (!ref) return key
       pending.push({ type: "text", text: `Tool result ${ref.call}:` })
       for (const part of ref.parts) {
         if (part.type === "text") pending.push({ type: "text", text: part.text })
@@ -236,7 +251,11 @@ export function chat(body, refs) {
           pending.push({ type: "image_url", image_url: { url: part.uri } })
         } else throw Error("Unsupported Chat media part")
       }
-    }
+      return "Media attached in the following user message."
+    })
+    if (typeof m.content === "string") m.content = restore(m.content)
+    else if (Array.isArray(m.content)) m.content = m.content.map(p =>
+      p.type === "text" && typeof p.text === "string" ? { ...p, text: restore(p.text) } : p)
     if (pending.length && body.messages[i + 1]?.role !== "tool") {
       messages.push({ role: "user", content: pending })
       pending = []
@@ -247,25 +266,16 @@ export function chat(body, refs) {
 }
 
 export function responses(body, refs) {
-  const seen = new Set()
+  if (!refs.size) return 0
+  const { seen, get } = references(refs)
   for (const item of body.input ?? []) {
     const tool = item.type === "function_call_output"
     if (!tool && item.role !== "user") continue
     const field = tool ? "output" : "content"
-    if (typeof item[field] === "string" && refs.has(item[field])) {
-      item[field] = [{ type: "input_text", text: item[field] }]
-    }
-    const parts = item[field]
-    if (!Array.isArray(parts)) continue
-    for (const [i, part] of parts.entries()) {
-      const ref = part.type === "input_text" && refs.get(part.text)
-      if (!ref) continue
-      if (ref.call !== (tool ? item.call_id : undefined) || seen.has(part.text)) {
-        throw Error("Unexpected audio reference in Responses")
-      }
-      seen.add(part.text)
-      parts[i] = { type: "input_audio", audio_url: ref.url }
-    }
+    item[field] = inline(item[field], "input_text", key => {
+      const ref = get(key, tool ? item.call_id ?? null : undefined)
+      return ref && { type: "input_audio", audio_url: ref.url }
+    })
   }
   return seen.size
 }
