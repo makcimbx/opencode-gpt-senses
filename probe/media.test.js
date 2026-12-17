@@ -38,6 +38,46 @@ function render(file, ...args) {
   execFileSync("ffmpeg", ["-nostdin", "-v", "error", ...args, file], { timeout: 15000 })
 }
 
+test("installation check: an aliased local Chat route exposes all tools and sends JPEG and WAV", async t => {
+  const { cwd, cleanup } = profile()
+  t.after(cleanup)
+  const source = "senses-check.mp4"
+  render(join(cwd, source), "-n", "-f", "lavfi", "-i", "color=c=blue:s=160x96:r=2:d=2",
+    "-f", "lavfi", "-i", "sine=f=660:d=2", "-c:v", "mpeg4", "-c:a", "aac")
+  const model = { providerID: "omniroute-makcimbx", id: "codex/gpt-6.3-astra",
+    package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: "http://127.0.0.1:9000/v1" },
+    capabilities: { input: ["image"] } }
+  const hooks = {}, tools = {}
+  const host = { hook(name, fn) { hooks[name] = fn; return { dispose() {} } } }
+  t.after(await plugin.setup({
+    model: { list: () => ({ data: [model] }) }, session: host, aisdk: host,
+    location: { directory: cwd, project: { canonical: cwd } }, permission: { assert() {} },
+    tool: { transform: fn => fn({ get() {}, add(tool) { tools[tool.name] = tool } }) },
+  }))
+  const event = { model, sessionID: "s", tools: { ...tools }, messages: [] }
+  await hooks.context(event)
+  const read = async (name, args) => (await event.tools[name].execute({ source, ...args }, event)).content
+  const info = JSON.parse((await read("get_media_info"))[0].text)
+  assert.ok(info.audio && info.video && Math.abs(info.duration - 2) < 0.1)
+  const overview = JSON.parse((await read("get_media_overview"))[0].text)
+  assert.ok(overview.activeAudio[0][1] > 1.9)
+  const audio = await read("read_audio", { start: 0, end: 1 })
+  const video = await read("read_video", { start: 1, end: 2, kind: "both", fps: 1 })
+  event.messages = [{ role: "tool", content: [audio, video].map((value, i) =>
+    ({ id: `call-${i}`, result: { type: "content", value } })) }]
+  await hooks.context(event)
+  const options = { fetch: (_, init) => JSON.parse(init.body) }
+  hooks.sdk({ model, options })
+  const messages = event.messages[0].content.map(p => ({ role: "tool", tool_call_id: p.id, content: p.result.value }))
+  const sent = await options.fetch("test", { headers: { "x-opencode-session-id": event.sessionID },
+    body: JSON.stringify({ model: model.id, messages }) })
+  assert.equal(sent.model, model.id)
+  const parts = sent.messages.at(-1).content.filter(p => p.type !== "text")
+  assert.deepEqual(parts.map(p => p.type), ["input_audio", "image_url", "input_audio"])
+  assert.match(parts[1].image_url.url, /^data:image\/jpeg;base64,/)
+  for (const i of [0, 2]) assert.equal(parts[i].input_audio.format, "wav")
+})
+
 test("one cycle with unequal delays and composited pixels, paths and inline files on an image-only route", async t => {
   const { cwd, cleanup } = profile()
   t.after(cleanup)

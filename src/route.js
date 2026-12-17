@@ -12,16 +12,15 @@ export function requireMedia(selected, kind) {
 }
 
 function detect(model) {
+  // Provider names and gateway prefixes are aliases, not transport capabilities.
+  if (model.id?.split("/").at(-1) !== "gpt-6.3-astra") return
   const url = URL.parse(model.settings?.baseURL)
-  if (!url) return
-  const local = ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)
-  if (model.providerID === "openai" && model.id === "gpt-6.3-astra") {
-    if (url.origin === "https://chatgpt.com" && /^\/backend-api\/codex\/?$/.test(url.pathname)) return "responses"
-    if (url.origin === "https://api.openai.com" && /^\/v1\/?$/.test(url.pathname)) return "api"
-    if (local && model.headers?.["sleeve-provider"]) return "sleev"
-  }
-  if (model.providerID === "opencode-omniroute" && /^(cx|codex)\/gpt-6\.3-astra$/.test(model.id)
-    && local && /\/v1\/?$/.test(url.pathname)) return "chat"
+  if (!url || !["http:", "https:"].includes(url.protocol)) return
+  if (url.origin === "https://chatgpt.com" && /^\/backend-api\/codex\/?$/.test(url.pathname)) return "responses"
+  if (url.origin === "https://api.openai.com" && /^\/v1\/?$/.test(url.pathname)) return "api"
+  if (!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)) return
+  if (model.package === adapters.chat && /\/v1\/?$/.test(url.pathname)) return "chat"
+  if (model.headers?.["sleeve-provider"]) return "sleev"
 }
 
 export function routes(options = {}) {
@@ -43,10 +42,10 @@ export async function connection(ctx, model) {
   const method = c => c?.type === "env" ? "key" : c?.method
   try {
     if (typeof ctx.integration.connection?.active === "function") {
-      return method(await ctx.integration.connection.active("openai"))
+      return method(await ctx.integration.connection.active(model.providerID))
     }
     // Older hosts may expose only the list. Never infer a choice from its order.
-    const { data } = await ctx.integration.get({ integrationID: "openai" })
+    const { data } = await ctx.integration.get({ integrationID: model.providerID })
     const methods = new Set(data.connections.map(method))
     if (methods.size === 1) return [...methods][0]
   } catch {
@@ -69,7 +68,7 @@ export function route(model, entries = {}, { ws = true, sdk = true, method } = {
   const input = model.capabilities?.input ?? []
   const transport = model.settings?.transport
   const via = detected === "api" ? (method === "oauth" ? "token-sharing" : method === "key" ? "key" : "unknown")
-    : detected === "chat" ? model.id.split("/")[0] : detected ?? "custom"
+    : detected ?? "custom"
   // The Chat adapter drops WAV even when the model advertises audio.
   const native = protocol === "responses" && input.includes("audio")
   const audio = mode === "auto" ? (native ? "native" : "compat") : mode

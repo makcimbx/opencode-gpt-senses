@@ -23,8 +23,38 @@ test("README installation options are accepted exactly as printed", () => {
   assert.equal(route(omni, entries), undefined)
 })
 
+test("Astra aliases use the last model segment, while overrides use the entire route", () => {
+  const alias = { ...omni, providerID: "omniroute-makcimbx", id: "codex/gpt-6.3-astra" }
+  const entries = routes({ routes: {
+    "omniroute-makcimbx/codex/gpt-6.3-astra": { mode: "off" },
+  } })
+  assert.equal(route(alias).audio, "compat")
+  assert.equal(route(alias, entries), undefined)
+  assert.equal(route({ ...alias, providerID: "other" }, entries).audio, "compat")
+  for (const id of [direct.id, "cx/gpt-6.3-astra", "team/another/gpt-6.3-astra"]) {
+    const model = { ...alias, id }
+    assert.equal(route(model, entries).audio, "compat")
+    assert.equal(route(model, entries, { sdk: false }).audio, "unavailable")
+  }
+  for (const id of ["codex/not-gpt-6.3-astra", "gpt-6.3-astra-mini", "gpt-6.3-astra/other", "gpt-6.3-astra/"]) {
+    assert.equal(route({ ...alias, id }), undefined)
+  }
+})
+
+test("aliases still need a matching endpoint and adapter", () => {
+  const alias = { providerID: "custom", id: "team/gpt-6.3-astra" }
+  assert.equal(route({ ...direct, ...alias }).audio, "native")
+  assert.equal(route({ ...sleev, ...alias }).attachment, "unavailable")
+  assert.equal(route({ ...omni, ...alias, headers: sleev.headers }).protocol, "chat")
+  for (const baseURL of ["https://example.org/v1", "http://localhost:9000/v2", "file://localhost/v1", "invalid"]) {
+    assert.equal(route({ ...omni, ...alias, settings: { baseURL } }), undefined)
+  }
+  assert.equal(route({ ...omni, ...alias, package: direct.package }), undefined)
+  assert.equal(route({ ...omni, ...alias, settings: { ...omni.settings, transport: "websocket" } }).audio, "unavailable")
+})
+
 test("overrides are exact, validated and reevaluated on a model switch", () => {
-  const custom = { ...omni, providerID: "test" }
+  const custom = { ...omni, providerID: "test", settings: { baseURL: "https://example.org/v1" } }
   const entries = routes({ routes: {
     "openai/gpt-6.3-astra": { mode: "compat" },
     "test/cx/gpt-6.3-astra": { mode: "auto", profile: "chat" },
@@ -105,6 +135,14 @@ test("the active OpenAI sign-in wins over other available methods and is resolve
   assert.equal(lists, 1)
 })
 
+test("an API alias cannot borrow another provider's sign-in or override token sharing", async () => {
+  const alias = { ...direct, providerID: "custom", id: "team/gpt-6.3-astra", settings: { baseURL: "https://api.openai.com/v1" } }
+  const ctx = { integration: { connection: { active: id => ({ method: id === alias.providerID ? "oauth" : "key" }) } } }
+  const entries = { "custom/team/gpt-6.3-astra": { profile: "responses", mode: "native" } }
+  const selected = route(alias, entries, { method: await connection(ctx, alias) })
+  assert.throws(() => requireMedia(selected, "audio"), /token sharing prohibits/)
+})
+
 test("auto uses the adapter, input capabilities and verified connection for each position", () => {
   const api = { ...direct, settings: { baseURL: "https://api.openai.com/v1" } }
   for (const [model, attachment, audio] of [
@@ -124,6 +162,6 @@ test("auto uses the adapter, input capabilities and verified connection for each
 test("auto does not transfer support to another transport, adapter or origin", () => {
   assert.equal(route({ ...direct, settings: { ...direct.settings, transport: "http" } }).audio, "unavailable")
   assert.equal(route({ ...omni, settings: { ...omni.settings, transport: "websocket" } }).audio, "unavailable")
-  for (const edit of [{ package: omni.package }, { providerID: "test" }, { id: "other" },
+  for (const edit of [{ package: omni.package }, { id: "other" },
     { settings: { baseURL: "https://example.org" } }]) assert.equal(route({ ...direct, ...edit }), undefined)
 })
