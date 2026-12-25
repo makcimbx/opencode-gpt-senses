@@ -44,7 +44,7 @@ test("Astra aliases use the last model segment, while overrides use the entire r
 test("Astra on an unverified endpoint retains metadata and supported frames", () => {
   const alias = { providerID: "custom", id: "team/gpt-6.3-astra" }
   assert.equal(route({ ...direct, ...alias }).audio, "native")
-  assert.equal(route({ ...sleev, ...alias }).attachment, "unavailable")
+  assert.equal(route({ ...sleev, ...alias }).attachment, "compat")
   assert.equal(route({ ...omni, ...alias, headers: sleev.headers }).protocol, "chat")
   for (const baseURL of ["https://example.org/v1", "http://localhost:9000/v2", undefined]) {
     const selected = route({ ...omni, ...alias, settings: { baseURL } })
@@ -183,8 +183,8 @@ test("an API alias cannot borrow another provider's sign-in or override token sh
 test("auto uses the adapter, input capabilities and verified connection for each position", () => {
   const api = { ...direct, settings: { baseURL: "https://api.openai.com/v1" } }
   for (const [model, attachment, audio] of [
-    [direct, "native", "native"], [sleev, "unavailable", "compat"],
-    [legacy, "compat", "compat"], [{ ...sleev, capabilities: legacy.capabilities }, "unavailable", "compat"],
+    [direct, "native", "native"], [sleev, "compat", "compat"],
+    [legacy, "compat", "compat"], [{ ...sleev, capabilities: legacy.capabilities }, "compat", "compat"],
     [omni, "compat", "compat"], [{ ...omni, id: "codex/gpt-6.3-astra" }, "compat", "compat"],
   ]) {
     const selected = route(model)
@@ -197,8 +197,14 @@ test("auto uses the adapter, input capabilities and verified connection for each
 })
 
 test("Sleev auto defers native audio only with both send hooks, and honors explicit native", () => {
-  for (const hooks of [{ ws: false }, { http: false }]) assert.equal(route(sleev, {}, hooks).audio, "native")
-  assert.equal(route(sleev, { "openai/gpt-6.3-astra": { mode: "native" } }).audio, "native")
+  for (const hooks of [{ ws: false }, { http: false }]) {
+    const selected = route(sleev, {}, hooks)
+    assert.deepEqual([selected.audio, selected.attachment], ["native", "native"])
+  }
+  for (const mode of ["native", "compat"]) {
+    const selected = route(sleev, { "openai/gpt-6.3-astra": { profile: "sleev", mode } })
+    assert.deepEqual([selected.audio, selected.attachment], [mode, mode])
+  }
 })
 
 test("auto does not transfer support to another transport, adapter or origin", () => {

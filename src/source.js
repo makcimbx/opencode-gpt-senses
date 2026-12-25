@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { processing } from "./processing.js"
 import { animation } from "./animation.js"
-import { audioLimit } from "./delivery.js"
+import { audioLimit, sleevAudioLimit } from "./delivery.js"
 
 // Exclude playlist, manifest and image-sequence demuxers even when the extension lies.
 export const localInput = ["-protocol_whitelist", "file", "-format_whitelist",
@@ -122,9 +122,14 @@ export function attachments(event, state) {
     }
   }
   const seen = new Set()
+  const maxClips = state.selected.via === "sleev" && state.selected.attachment === "compat" ? sleevAudioLimit : Infinity
+  let clips = 0
   let remaining = audioLimit
   event.messages = event.messages.map(m => {
-    if (m.role === "assistant") remaining = audioLimit
+    if (m.role === "assistant") {
+      remaining = audioLimit
+      clips = 0
+    }
     if (m.role !== "user") return m
     const content = m.content.flatMap(part => {
       const { source, mediaType } = part.media ?? {}
@@ -162,8 +167,11 @@ export function attachments(event, state) {
       const direct = inline && state.selected.attachment !== "unavailable"
         && /^audio\/(x-)?wav$/i.test(mediaType) && shortWav(data)
       const encoded = direct ? 4 * Math.ceil(data.length / 3) : 0
-      const send = direct && encoded <= remaining
-      if (send) remaining -= encoded
+      const send = direct && clips < maxClips && encoded <= remaining
+      if (send) {
+        remaining -= encoded
+        clips++
+      }
       const hint = send ? "Audio included. Use this reference only for another read."
         : direct ? "Audio budget reached. Use read_audio on this reference in a separate step."
         : image ? "Animation. Use get_media_info, then read_video for selected frames."

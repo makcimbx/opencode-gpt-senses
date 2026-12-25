@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto"
 import { animation } from "./animation.js"
 
 export const audioLimit = 2 ** 21
-const sleevAudioLimit = 4
+export const sleevAudioLimit = 4
 const overBudget = "Audio exceeds 2 MiB Base64 for this request. Shorten the interval or request frames only."
 
 const guidance = new Map([
@@ -95,7 +95,7 @@ export function prepare(event, selected = "responses", signer = probeMarkers) {
       return { ...p, result: { ...p.result, value: encode(p.result.value, m.id ?? message, p.id, audio) } }
     }) }
   })
-  // Sleev tool WAVs bypass Core's count limit. Keep their markers stable for
+  // Adapted Sleev WAVs bypass Core's count limit. Keep their markers stable for
   // prefix comparison, but retain only the last four payloads for a full replay.
   if (via === "sleev" && refs.size > sleevAudioLimit) {
     let remaining = refs.size

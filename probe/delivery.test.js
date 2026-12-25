@@ -306,6 +306,34 @@ test("Responses restores wrapped tool and attachment markers in place without cr
   assert.throws(() => responses({ input: [{ ...output(result), call_id: "other" }] }, refs), /Unexpected/)
 })
 
+test("Sleev sends short user WAVs once over WS or HTTP and keeps excess attachments readable", async t => {
+  const { hooks, models } = await setup(t)
+  const model = models[0] = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
+  const event = { model, sessionID: "s", kind: "primary" }
+  const content = Array.from({ length: 5 }, (_, i) => {
+    const data = Buffer.alloc(48, i)
+    data.write("WAVEfmt ", 8)
+    data.writeUInt32LE(32000, 28)
+    return { type: "media", media: { mediaType: "audio/wav", source: { type: "bytes", data } } }
+  })
+  const e = { ...event, tools: {}, messages: [{ role: "user", id: "m", content }] }
+  await hooks.context(e)
+  const parts = e.messages[0].content
+  assert.match(parts.at(-1).text, /media:\w+.*budget.*read_audio/)
+  const body = JSON.stringify({ model: model.id, input: [{ role: "user",
+    content: parts.map(p => ({ type: "input_text", text: p.text })) }] })
+  const ws = { ...event, frame: body }
+  hooks["experimental.ws.send"](ws)
+  assert.doesNotMatch(ws.frame, /gpt-senses:|omitted/)
+  const sent = JSON.parse(ws.frame)
+  assert.deepEqual(sent.input[0].content.filter(p => p.type === "input_audio").map(p => p.audio_url),
+    content.slice(0, 4).map(p => `data:audio/wav;base64,${p.media.source.data.toString("base64")}`))
+  const http = { ...event, request: new Request(`${model.settings.baseURL}/responses`, { method: "POST", body }) }
+  await hooks["http.request"](http)
+  assert.equal(http.response, undefined)
+  assert.deepEqual(await http.request.json(), sent)
+})
+
 test("Sleev keeps the Responses prefix stable across six clips and bounds full replays", async t => {
   const { hooks, models } = await setup(t)
   const model = models[0] = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }

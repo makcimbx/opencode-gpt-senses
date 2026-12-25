@@ -116,7 +116,6 @@ export function route(model, entries = {}, { ws = true, sdk = true, http = true,
   else if (audio === "compat" && driver === "http" && (!http || !web))
     reason = "Chat HTTP interception unavailable. Check baseURL and the OpenCode http.request hook."
   const delivery = reason ? "unavailable" : audio
-  const attachment = profile === "sleev" || detected === "sleev" ? "unavailable" : delivery
   const httpFallback = mode === "auto" && native && defer && !reason
-  return { protocol, driver, via, audio: delivery, attachment, frames: input.includes("image"), reason, httpFallback }
+  return { protocol, driver, via, audio: delivery, attachment: delivery, frames: input.includes("image"), reason, httpFallback }
 }

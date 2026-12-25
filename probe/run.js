@@ -49,9 +49,6 @@ try {
   const expected = generate(cwd)
   const wav = digest(readFileSync(join(cwd, "attachment.wav")))
   expected.push([...expected[1], ...expected[2]])
-  if (route === "sleev" && active) {
-    prompts[0] = "Report the three spoken English words in the attached audio."
-  }
   let attachment = "attachment.wav"
   let target
   if (switching) {
@@ -246,8 +243,8 @@ try {
         const attached = !last?.incremental || i === 0
         const byId = new Map(calls.map(c => [c.result, c.media]))
         const delivered = last?.rows.flatMap(r => byId.get(r.result) ?? []) ?? []
-        if (attached && route !== "sleev") delivered.unshift(wav)
-        passed &&= exactMedia(last, delivered)
+        if (attached) delivered.unshift(wav)
+        passed &&= (i !== 0 || (packets.length === 1 && !calls.length)) && exactMedia(last, delivered)
           && lastParts.filter(p => p.startsWith("input_audio")).length === sent + Number(attached)
           && lastParts.filter(p => ["image_url", "input_image"].includes(p)).length === sent
           && calls.filter(e => e.parts.includes("image")).length === count
