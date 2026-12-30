@@ -19,19 +19,20 @@ test("parallel long reads reserve once before history; a later step can proceed"
   assert.equal((await run()).content[0], sound)
 })
 
-test("Sleev limits fresh audio to four clips per step without counting frames", async t => {
+test("Sleev limits parallel audio and video reads by Base64 size per step", async t => {
   const tools = {}
+  const sound = { type: "file", uri: "data:audio/wav;base64," + "A".repeat(320 * 1024) }
+  const frame = { type: "file", uri: "data:image/jpeg;base64," + "A".repeat(256 * 1024) }
   const scope = await register({ tool: { transform: fn => fn({
     get: key => tools[key], add: t => { tools[t.name] = t },
-  }) } }, (_, kind) => ({ content: [{ type: "file", uri: kind === "frames" ? "data:image/jpeg;base64,AAAA" : "data:audio/wav;base64,QUJD" }] }))
+  }) } }, (_, kind) => ({ content: kind === "both" ? [frame, sound] : [sound] }))
   t.after(scope.close)
   const event = { sessionID: "s", messages: [] }
   const selected = { via: "sleev", audio: "compat", frames: true }
   const read = () => tools.read_audio.execute({ start: 0, end: 1 }, event)
   scope(event, selected)
-  await Promise.all(Array.from({ length: 4 }, read))
-  await tools.read_video.execute({ kind: "frames" }, event)
-  await assert.rejects(read(), /four audio segments/)
+  await Promise.all([...Array.from({ length: 5 }, read), tools.read_video.execute({ kind: "both" }, event)])
+  await assert.rejects(read(), /2 MiB/)
   scope(event, selected)
   await read()
 })

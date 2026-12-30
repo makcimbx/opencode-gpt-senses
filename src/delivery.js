@@ -2,7 +2,6 @@ import { createHash, createHmac, randomBytes } from "node:crypto"
 import { animation } from "./animation.js"
 
 export const audioLimit = 2 ** 21
-export const sleevAudioLimit = 4
 const overBudget = "Audio exceeds 2 MiB Base64 for this request. Shorten the interval or request frames only."
 
 const guidance = new Map([
@@ -95,15 +94,6 @@ export function prepare(event, selected = "responses", signer = probeMarkers) {
       return { ...p, result: { ...p.result, value: encode(p.result.value, m.id ?? message, p.id, audio) } }
     }) }
   })
-  // Adapted Sleev WAVs bypass Core's count limit. Keep their markers stable for
-  // prefix comparison, but retain only the last four payloads for a full replay.
-  if (via === "sleev" && refs.size > sleevAudioLimit) {
-    let remaining = refs.size
-    for (const ref of refs.values()) {
-      if (remaining-- <= sleevAudioLimit) break
-      delete ref.url
-    }
-  }
   // Without a send hook, conservatively account for the entire native request.
   if (selected.fullBudget) {
     const items = []
@@ -161,10 +151,6 @@ function bytes(data) {
 export function reserve(state, parts) {
   const size = parts?.reduce((n, p) => n + bytes(wav(p)), 0) ?? 0
   if (state.reserved + size > audioLimit) throw Error(overBudget)
-  if (size && state.selected.via === "sleev" && state.selected.audio === "compat") {
-    if (state.clips >= sleevAudioLimit) throw Error("Request at most four audio segments per step. Read the next segment separately.")
-    state.clips++
-  }
   state.reserved += size
 }
 
@@ -288,8 +274,7 @@ export function responses(body, refs) {
     const field = tool ? "output" : "content"
     item[field] = inline(item[field], "input_text", key => {
       const ref = get(key, tool ? item.call_id ?? null : undefined)
-      if (!ref) return
-      return ref.url ? { type: "input_audio", audio_url: ref.url } : { type: "input_text", text: omitted }
+      if (ref) return { type: "input_audio", audio_url: ref.url }
     })
   }
   return seen.size

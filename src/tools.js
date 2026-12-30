@@ -80,7 +80,6 @@ export async function register(ctx, run) {
       sessions.set(sessionID, state)
     }
     state.reserved = 0
-    state.clips = 0
     state.selected = selected
     state.touch()
     return state

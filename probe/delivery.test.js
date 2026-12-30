@@ -310,8 +310,8 @@ test("Sleev sends short user WAVs once over WS or HTTP and keeps excess attachme
   const { hooks, models } = await setup(t)
   const model = models[0] = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
   const event = { model, sessionID: "s", kind: "primary" }
-  const content = Array.from({ length: 5 }, (_, i) => {
-    const data = Buffer.alloc(48, i)
+  const content = Array.from({ length: 7 }, (_, i) => {
+    const data = Buffer.alloc(240 * 1024, i)
     data.write("WAVEfmt ", 8)
     data.writeUInt32LE(32000, 28)
     return { type: "media", media: { mediaType: "audio/wav", source: { type: "bytes", data } } }
@@ -327,14 +327,14 @@ test("Sleev sends short user WAVs once over WS or HTTP and keeps excess attachme
   assert.doesNotMatch(ws.frame, /gpt-senses:|omitted/)
   const sent = JSON.parse(ws.frame)
   assert.deepEqual(sent.input[0].content.filter(p => p.type === "input_audio").map(p => p.audio_url),
-    content.slice(0, 4).map(p => `data:audio/wav;base64,${p.media.source.data.toString("base64")}`))
+    content.slice(0, 6).map(p => `data:audio/wav;base64,${p.media.source.data.toString("base64")}`))
   const http = { ...event, request: new Request(`${model.settings.baseURL}/responses`, { method: "POST", body }) }
   await hooks["http.request"](http)
   assert.equal(http.response, undefined)
   assert.deepEqual(await http.request.json(), sent)
 })
 
-test("Sleev keeps the Responses prefix stable across six clips and bounds full replays", async t => {
+test("Sleev keeps the Responses prefix stable and replays all six clips within budget", async t => {
   const { hooks, models } = await setup(t)
   const model = models[0] = { ...direct, settings: omni.settings, headers: { "sleeve-provider": "codex" } }
   const event = { model, sessionID: "s", kind: "primary" }
@@ -362,8 +362,7 @@ test("Sleev keeps the Responses prefix stable across six clips and bounds full r
     return JSON.parse(ws.frame).input
   }
   const full = send(after)
-  assert.deepEqual(full.map(p => p.output.at(-1).audio_url), [undefined, undefined, ...Array(4).fill(sound.uri)])
-  assert.ok(full.slice(0, 2).every(p => p.output.at(-1).text.includes("omitted")))
+  assert.deepEqual(full.map(p => p.output.at(-1).audio_url), Array(6).fill(sound.uri))
   assert.ok(full.every(p => p.output[1].type === "input_image"))
   assert.deepEqual(send({ previous_response_id: "prior", input: after.input.slice(-2) }), full.slice(-2))
   assert.equal(history[1].content[0].result.value.at(-1), sound)

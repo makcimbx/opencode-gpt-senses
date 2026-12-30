@@ -6,18 +6,24 @@ import { cli, profile } from "./profile.js"
 
 const { cwd, env, cleanup } = profile()
 const mode = process.argv[2] ?? "auto"
+const proxy = process.env.SENSES_TEST_SLEEV === "1"
 const model = "gpt-6.3-astra"
 const requests = []
 
-// Each pair contributes two WAVs and one JPEG. The third pair crosses
-// OpenCode 2.6.1's four-item audio/video history threshold.
+// Cross Core's history threshold, then request six fresh WAVs in one step.
+const steps = Array.from({ length: 3 }, (_, start) => [
+  { name: "read_audio", start, end: start + 1 },
+  { name: "read_video", start, end: start + 1, kind: "both", fps: 1 },
+])
+steps.push(Array.from({ length: 6 }, (_, i) => ({ name: "read_audio", start: i / 2, end: (i + 1) / 2 })))
+
 function reply(ws, frame) {
   const body = JSON.parse(frame)
   const n = requests.length + 1
-  const output = n <= 3 ? ["read_audio", "read_video"].map((name, i) => ({
+  const output = steps[n - 1]?.map(({ name, ...args }, i) => ({
     id: `fc_${n}_${i}`, call_id: `call_${n}_${i}`, type: "function_call", status: "completed", name,
-    arguments: JSON.stringify({ source: "clip.mp4", start: n - 1, end: n, ...(i ? { kind: "both", fps: 1 } : {}) }),
-  })) : [{ id: "msg_done", type: "message", role: "assistant", status: "completed",
+    arguments: JSON.stringify({ source: "clip.mp4", ...args }),
+  })) ?? [{ id: "msg_done", type: "message", role: "assistant", status: "completed",
     content: [{ type: "output_text", text: "OK", annotations: [] }] }]
   const response = { id: `resp_${n}`, object: "response", model, created_at: 1700000000, status: "in_progress", output: [] }
   requests.push(body)
@@ -55,13 +61,14 @@ const server = Bun.serve({
 try {
   execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=2:d=3",
     "-f", "lavfi", "-i", "sine=f=660:d=3", "-c:v", "mpeg4", "-c:a", "aac", "clip.mp4"], { cwd })
-  const baseURL = `http://127.0.0.1:${server.port}`
+  const local = `http://127.0.0.1:${server.port}`
+  const baseURL = proxy ? `http://127.0.0.1:17321/sleev/opencode/${local}` : local
   env.OPENAI_API_KEY = "offline"
   env.OPENAI_BASE_URL = baseURL
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
     plugins: [{ package: fileURLToPath(new URL("../", import.meta.url)), options: { routes: { [`openai/${model}`]: { mode } } } }],
     providers: { openai: { settings: { baseURL, transport: "websocket" },
-      headers: { "sleeve-provider": "codex", "sleeve-harness": "opencode" },
+      headers: { "sleeve-provider": "local-test", "sleeve-harness": "opencode" },
       models: { [model]: { capabilities: { input: ["text", "audio", "image"], tools: true } } } } },
   })
   const child = Bun.spawn({ cmd: [cli, "run", "--standalone", "--format", "json", "--model", `openai/${model}`,
@@ -70,17 +77,18 @@ try {
   console.table(requests.map(r => ({ mode, previous: r.previous_response_id ?? "full", items: r.input.length,
     audio: r.input.flatMap(x => x.output ?? []).filter(p => p.type === "input_audio").length,
     removed: JSON.stringify(r.input).match(/This audio was removed/g)?.length ?? 0 })))
-  assert.ok(exit === 0 && requests.length === 4, `${exit} ${out.slice(-300)} ${err.slice(-300)}`)
+  assert.ok(exit === 0 && requests.length === steps.length + 1, `${exit} ${out.slice(-300)} ${err.slice(-300)}`)
   for (const [i, body] of requests.entries()) {
     assert.ok(!JSON.stringify(body).includes("gpt-senses:v1:"))
     if (!i) continue
     assert.equal(body.previous_response_id, `resp_${i}`)
-    assert.deepEqual(body.input.map(x => x.call_id), [`call_${i}_0`, `call_${i}_1`])
+    const step = steps[i - 1]
+    assert.deepEqual(body.input.map(x => x.call_id), step.map((_, j) => `call_${i}_${j}`))
     for (const [j, item] of body.input.entries()) {
       const audio = item.output.filter(p => p.type === "input_audio")
       assert.equal(audio.length, 1)
       assert.match(audio[0].audio_url, /^data:audio\/wav;base64,UklGR/)
-      assert.equal(item.output.filter(p => p.type === "input_image").length, j)
+      assert.equal(item.output.filter(p => p.type === "input_image").length, step[j].kind === "both" ? 1 : 0)
     }
   }
 } finally {
