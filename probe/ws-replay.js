@@ -16,6 +16,9 @@ const steps = Array.from({ length: 3 }, (_, start) => [
   { name: "read_video", start, end: start + 1, kind: "both", fps: 1 },
 ])
 steps.push(Array.from({ length: 6 }, (_, i) => ({ name: "read_audio", start: i / 2, end: (i + 1) / 2 })))
+// Accumulated history exceeds the wire limit, each continuation still fits.
+steps.push([{ name: "read_audio", start: 0, end: 25 }], [{ name: "read_audio", start: 25, end: 50 }])
+steps.push([{ name: "read_audio", start: 0, end: 25 }], [{ name: "read_audio", start: 0, end: 25, replay: true }])
 
 function reply(ws, frame) {
   const body = JSON.parse(frame)
@@ -60,7 +63,7 @@ const server = Bun.serve({
 })
 try {
   execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=2:d=3",
-    "-f", "lavfi", "-i", "sine=f=660:d=3", "-c:v", "mpeg4", "-c:a", "aac", "clip.mp4"], { cwd })
+    "-f", "lavfi", "-i", "sine=f=660:d=50", "-c:v", "mpeg4", "-c:a", "aac", "clip.mp4"], { cwd })
   const local = `http://127.0.0.1:${server.port}`
   const baseURL = proxy ? `http://127.0.0.1:17321/sleev/opencode/${local}` : local
   env.OPENAI_API_KEY = "offline"
@@ -85,6 +88,11 @@ try {
     const step = steps[i - 1]
     assert.deepEqual(body.input.map(x => x.call_id), step.map((_, j) => `call_${i}_${j}`))
     for (const [j, item] of body.input.entries()) {
+      if (i === 7) {
+        assert.match(JSON.stringify(item.output), /Already read/)
+        assert.ok(!JSON.stringify(item.output).includes("input_audio"))
+        continue
+      }
       const audio = item.output.filter(p => p.type === "input_audio")
       assert.equal(audio.length, 1)
       assert.match(audio[0].audio_url, /^data:audio\/wav;base64,UklGR/)

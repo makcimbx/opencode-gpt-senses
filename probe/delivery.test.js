@@ -543,6 +543,57 @@ test("count actual Base64 only; omit oldest audio without losing tool frames or 
   assert.equal(body.messages.at(-1).content[0].input_audio.data.length, size)
 })
 
+test("SDK Chat overflow keeps tool IDs, frames and stable clip labels while replay advances", async t => {
+  const { hooks } = await setup(t)
+  const options = { fetch: (_, init) => JSON.parse(init.body).messages }
+  hooks.sdk({ model: omni, options })
+  const messages = []
+  async function send() {
+    const e = { model: omni, sessionID: "s", messages }
+    await hooks.context(e)
+    const wire = e.messages.map(m => m.role !== "tool" ? m : {
+      role: "tool", tool_call_id: m.content[0].id, content: `<sleev-id-m1>${m.content[0].result.value}</sleev-id-m1>`,
+    })
+    return options.fetch("test", { headers: { "x-opencode-session-id": "s" }, body: JSON.stringify({ messages: wire }) })
+  }
+  let prior
+  for (const id of ["A", "B", "C", "D", "E"]) {
+    const p = tool(id)
+    p.result.value[3] = { ...sound, uri: `data:audio/wav;base64,${id.repeat(680000)}` }
+    messages.push({ role: "assistant", content: [{ type: "text", text: "notes" }] }, { role: "tool", content: [p] })
+    const sent = await send()
+    const ids = sent.filter(m => m.role === "tool").map(m => m.tool_call_id)
+    const parts = sent.filter(m => m.role === "user").flatMap(m => m.content)
+    assert.equal(ids.join(""), "ABCDE".slice(0, messages.length / 2))
+    assert.equal(parts.filter(p => p.image_url).length, ids.length)
+    assert.deepEqual(parts.filter(p => p.input_audio).map(p => p.input_audio.data[0]), ids.slice(-3))
+    if (id === "E") {
+      assert.deepEqual(sent.slice(0, prior.length - 1), prior.slice(0, -1))
+      assert.deepEqual(sent.at(-1).content.filter(p => /^Audio #/.test(p.text)).map(p => p.text), ["Audio #3:", "Audio #4:"])
+      assert.match(sent[8].content.at(-1).text, /Audio #3/)
+      assert.deepEqual(await send(), sent)
+    }
+    prior = sent
+  }
+  assert.ok(messages[1].content[0].result.value[3].uri)
+})
+
+test("Chat keeps separate fresh attachments in place and rejects an oversized step atomically", () => {
+  const audio = data => ({ type: "input_audio", input_audio: { data, format: "wav" } })
+  const user = clip => ({ role: "user", content: [clip] })
+  const old = audio("A".repeat(1500000))
+  const first = audio("B".repeat(1100000))
+  const last = audio("C".repeat(1100000))
+  const messages = [user(old), { role: "assistant" }, user(first), user(last)]
+  assert.throws(() => budget({ messages }), /Shorten/)
+  assert.equal(messages[0].content[0], old)
+  last.input_audio.data = "AAAA"
+  assert.equal(budget({ messages }), true)
+  assert.equal(messages[2].content[0], first)
+  assert.equal(messages[3].content[0], last)
+  assert.equal(budget({ messages }), false)
+})
+
 test("frame-only selection remains available when the audio route is unavailable", () => {
   const selected = { frames: true, audio: "unavailable" }
   assert.throws(() => requireMedia(selected, "both"), /Audio delivery unavailable/)

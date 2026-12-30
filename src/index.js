@@ -34,9 +34,10 @@ export default {
     let ws = false, sdk = false, http = false
     const choose = (model, method) => route(model, entries, { method, ws, sdk, http })
     const match = (a, b) => a.providerID === b.providerID && a.id === b.id
-    const scope = await register(ctx, async (state, kind, input, call, operation) => {
+    const scope = await register(ctx, async (state, kind, input, call, operation, claim) => {
       return withSource(ctx, call, state.sources, input.source, (file, job, fingerprint) =>
-        readMedia(file, kind, input, call.signal, { operation, job, schedule, fingerprint, selected: state.selected, cache: state.cache ??= new Map() }))
+        readMedia(file, kind, input, call.signal, { operation, job, schedule, fingerprint, claim,
+          selected: state.selected, cache: state.cache ??= new Map() }))
     })
 
     function clear(id) {

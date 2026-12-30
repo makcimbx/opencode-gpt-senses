@@ -70,6 +70,8 @@ function release(entry) {
 
 export function idle(state) {
   state.cache?.clear()
+  state.reads?.clear()
+  state.claimed?.clear()
   for (const entry of state.sources?.values() ?? []) {
     if (!entry.timer) release(entry)
   }
@@ -164,8 +166,8 @@ export function attachments(event, state) {
       const encoded = direct ? 4 * Math.ceil(data.length / 3) : 0
       const send = direct && encoded <= remaining
       if (send) remaining -= encoded
-      const hint = send ? "Audio included. Use this reference only for another read."
-        : direct ? "Audio budget reached. Use read_audio on this reference in a separate step."
+      const hint = send ? "Short WAV. Record findings for later steps."
+        : direct ? "Audio budget reached. Available separately via read_audio."
         : image ? "Animation. Use get_media_info, then read_video for selected frames."
         : state.selected.audio === "unavailable" ? `${state.selected.reason} Use get_media_info, get_media_overview or available frames only.`
         : "Use get_media_info, then read_audio or read_video for selected intervals."

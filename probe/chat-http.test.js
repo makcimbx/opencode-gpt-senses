@@ -12,27 +12,38 @@ test("built-in Chat with declared audio still needs HTTP adaptation", t => check
 test("built-in OpenAI Chat with a local model alias", t => check(t, { adapter: "openai/chat", alias: "local-astra" }))
 test("built-in Chat on a nonstandard base path accepts an exact opt-in", t => check(t, { custom: true }))
 test("built-in Chat without attachments delivers WAV, video audio and a mixed result", t => check(t, { toolsOnly: true }))
+test("Chat replay after the audio limit", t => check(t, { replay: true }))
 if (process.env.SENSES_TEST_SLEEV === "1") {
   test("built-in Chat through local Sleev to the test server", t => check(t, { sleev: true, toolsOnly: true }))
+  test("Chat replay after the audio limit through local Sleev", t => check(t, { sleev: true, replay: true }))
 }
 
-async function check(t, { adapter = "openai-compatible", audio, alias, custom, sleev, toolsOnly } = {}) {
+async function check(t, { adapter = "openai-compatible", audio, alias, custom, sleev, toolsOnly, replay } = {}) {
   const { cwd, env, cleanup } = profile()
   t.after(cleanup)
   const id = "codex/gpt-6.3-astra"
   const name = alias ?? id
   const provider = "omniroute-makcimbx"
   const path = custom ? "/proxy/team" : "/v1"
-  const source = "check.mp4"
-  execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=2:d=1",
-    "-f", "lavfi", "-i", "sine=f=660:d=1", "-c:v", "mpeg4", "-c:a", "aac", source], { cwd })
-  execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.25", "short.wav"], { cwd })
+  const source = replay ? "long.wav" : "check.mp4"
   const steps = []
-  if (toolsOnly) {
-    steps.push(["read_audio", { source: "short.wav", start: 0, end: 0.25 }, ["input_audio"]])
-    steps.push(["read_video", { source, start: 0, end: 1, kind: "audio" }, ["input_audio"]])
+  if (replay) {
+    execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=70", source], { cwd })
+    // Four clips fit, the fifth overflows. Two duplicates target an evicted clip.
+    for (const start of [0, 10, 20, 30, 40, 50, 60, 0, 0]) {
+      steps.push(["read_audio", { source, start, end: start + 10 }])
+    }
+    steps.push(["read_audio", { source, start: 0, end: 10, replay: true }])
+  } else {
+    execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=2:d=1",
+      "-f", "lavfi", "-i", "sine=f=660:d=1", "-c:v", "mpeg4", "-c:a", "aac", source], { cwd })
+    execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.25", "short.wav"], { cwd })
+    if (toolsOnly) {
+      steps.push(["read_audio", { source: "short.wav", start: 0, end: 0.25 }, ["input_audio"]])
+      steps.push(["read_video", { source, start: 0, end: 1, kind: "audio" }, ["input_audio"]])
+    }
+    steps.push(["read_video", { source, start: 0, end: 1, kind: "both", fps: 1 }, ["image_url", "input_audio"]])
   }
-  steps.push(["read_video", { source, start: 0, end: 1, kind: "both", fps: 1 }, ["image_url", "input_audio"]])
   const requests = []
   const server = createServer(async (req, res) => {
     if (req.url !== `${path}/chat/completions`) return res.writeHead(404).end()
@@ -71,7 +82,8 @@ async function check(t, { adapter = "openai-compatible", audio, alias, custom, s
     } },
   })
   const run = promisify(execFile)(cli, ["run", "--standalone", "--format", "json", "--title", "Local test",
-    ...(toolsOnly ? ["--print-logs"] : ["--file", "short.wav"]), "--model", `${provider}/${name}`, "Inspect check.mp4"], { cwd, env, timeout: 30000 })
+    ...(toolsOnly || replay ? ["--print-logs"] : ["--file", "short.wav"]), "--model", `${provider}/${name}`, `Inspect ${source}`],
+  { cwd, env, timeout: 30000, maxBuffer: 8 * 1024 ** 2 })
   run.child.stdin.end()
   const { stdout, stderr } = await run.catch(e => { t.diagnostic(e.stdout.slice(-500)); throw e })
   assert.equal(requests.length, steps.length + 1, `${stdout.slice(-500)}\n${stderr.slice(-500)}`)
@@ -86,7 +98,27 @@ async function check(t, { adapter = "openai-compatible", audio, alias, custom, s
     assert.equal(body.model, id)
     assert.ok(!JSON.stringify(body).includes("gpt-senses:v1:"))
     const parts = body.messages.flatMap(m => m.role === "user" && Array.isArray(m.content) ? m.content : [])
-    assert.ok(JSON.stringify(body.messages).includes("Inspect check.mp4"))
+    assert.ok(JSON.stringify(body.messages).includes(`Inspect ${source}`))
+    if (replay) {
+      const previous = requests[i - 1]?.body.messages ?? []
+      const wavs = parts.filter(p => p.input_audio)
+      assert.equal(wavs.length, Math.min(i, 4))
+      assert.ok(wavs.reduce((n, p) => n + p.input_audio.data.length, 0) <= 2 ** 21)
+      const duplicate = i === 8 || i === 9
+      const last = body.messages.at(-1)
+      if (duplicate) assert.match(JSON.stringify(last.content), /Already read/)
+      else if (i) assert.ok(last.content.some(p => p.input_audio))
+      // Compare after the proxy, including Sleev's numbering. Only the first
+      // overflow changes the layout; subsequent edits start at the prior WAV group.
+      const hasAudio = m => Array.isArray(m.content) && m.content.some(p => p.input_audio)
+      const stable = i <= 4 || duplicate ? previous.length
+        : i === 5 ? previous.findIndex(hasAudio) : previous.findLastIndex(hasAudio)
+      assert.ok(stable >= 0)
+      for (let j = 0; j < stable; j++) {
+        assert.ok(JSON.stringify(previous[j]) === JSON.stringify(body.messages[j]), `step ${i}, changed message ${j}`)
+      }
+      continue
+    }
     const types = parts.filter(p => p.type !== "text").map(p => p.type)
     if (sleev) t.diagnostic(JSON.stringify({ wrapped: JSON.stringify(body.messages).includes("<sleev-id-"), types }))
     const expected = steps.slice(0, i).flatMap(step => step[2])

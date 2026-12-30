@@ -110,7 +110,7 @@ export function prepare(event, selected = "responses", signer = probeMarkers) {
   return refs
 }
 
-const omitted = "Older audio omitted to fit the request. Request that segment again if needed."
+const omitted = "Older audio omitted from replay. Use prior observations."
 
 // Compaction may run without a primary request or after its markers expire.
 // Only already extracted audio on a native route can be replayed as sound.
@@ -165,23 +165,46 @@ export function budget(body, context = false) {
 
 function limitAudio(items, last, context, textType = "text") {
   let total = 0
-  const old = []
+  const clips = []
+  let group
   for (const [i, m] of items.entries()) {
+    if (m.role === "assistant") group = undefined
     const parts = m.output ?? m.content
     if (!Array.isArray(parts)) continue
     for (const [index, part] of parts.entries()) {
       const size = context ? bytes(wav(part)) : part.type === "input_audio" ? bytes(part.audio_url ?? part.input_audio?.data) : 0
       if (!size) continue
       total += size
-      if (i < last) old.push({ parts, index, size })
+      group ??= parts
+      clips.push({ parts, index, size, old: i < last, group, role: m.role })
     }
   }
   if (total <= audioLimit) return false
-  for (const { parts, index, size } of old) {
-    parts[index] = { type: textType, text: omitted }
-    if ((total -= size) <= audioLimit) return true
+  let first = 0
+  while (total > audioLimit) {
+    if (!clips[first].old) throw Error(overBudget)
+    total -= clips[first++].size
   }
-  throw Error(overBudget)
+
+  // Full Chat has no previous_response_id. Once history overflows, keep the
+  // same numbered text at every earlier position, even while the clip still
+  // fits. Otherwise each eviction changes a different old user message and
+  // Sleev renumbers subsequent media. Anchor replay to the newest audio
+  // message so text-only continuations leave the entire prefix untouched.
+  const tail = !context && textType === "text" && clips.every(c => c.role === "user") ? clips.at(-1).group : undefined
+  const replay = []
+  for (const [n, { parts, index, group }] of clips.entries()) {
+    if (tail && group !== tail) {
+      const label = `Audio #${n + 1}`
+      if (n >= first) replay.push({ type: "text", text: `${label}:` }, parts[index])
+      parts[index] = { type: "text", text: ` [${label}; omitted unless listed in replay.]` }
+    } else if (n < first) {
+      parts[index] = { type: textType, text: omitted }
+    }
+  }
+  if (replay.length) tail.unshift({ type: "text", text: "Replay of earlier clips:" }, ...replay,
+    { type: "text", text: "End of replay." })
+  return true
 }
 
 function chatAudio(url) {

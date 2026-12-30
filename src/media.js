@@ -254,11 +254,20 @@ async function stamp(file) {
   return [file, s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join("\0")
 }
 
-async function tracks(file, kind, input, operation, info, job, selected) {
+async function tracks(file, kind, input, operation, info, job, options, source) {
+  const { selected, claim } = options
   if (operation === "video" && input.kind === undefined && info.video &&
       (!info.audio || !overlaps(info.audioRange, input.start, input.end) || selected?.audio === "unavailable")) kind = "frames"
   const range = selection(info, kind, input, operation)
   if (selected) requireMedia(selected, kind)
+  if (claim && kind !== "frames") {
+    // Use the effective selection and the same seek precision as extract().
+    // Files use their verified stamp, inline media their content fingerprint.
+    const { start, duration, fps, size, crop } = range
+    const visual = kind === "both" ? [fps, size, crop?.x, crop?.y, crop?.width, crop?.height] : null
+    const text = claim(JSON.stringify([source, start.toFixed(6), duration.toFixed(6), visual]))
+    if (text) return [{ type: "text", text }]
+  }
   if (info.animation) range.indices = await animationSelection(file, info, range, job)
   const readers = kind === "both" ? [pictures, sound] : [kind === "frames" ? pictures : sound]
   const results = await Promise.allSettled(readers.map(read => read(file, range, job).catch(job.abort)))
@@ -278,7 +287,7 @@ export async function readMedia(file, kind, input, cancel, options = {}) {
   job.check()
   const content = kind === "info" ? [{ type: "text", text: JSON.stringify(info) }]
     : kind === "overview" ? [{ type: "text", text: JSON.stringify(await overview(file, info, input, job, interval)) }]
-    : await tracks(file, kind, input, operation, info, job, options.selected)
+    : await tracks(file, kind, input, operation, info, job, options, key)
   if (Buffer.byteLength(JSON.stringify({ content })) > maxResult) {
     throw Error("Encoded result exceeds 2 MiB. Reduce FPS, size or duration.")
   }

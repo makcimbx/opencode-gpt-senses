@@ -6,6 +6,7 @@ const segment = limit => ({
   source,
   start: { type: "number", minimum: 0, description: "Inclusive start in seconds from the beginning of the file." },
   end: { type: "number", description: `Exclusive end in seconds. Read 0.001 to ${limit} seconds.` },
+  replay: { type: "boolean", description: "Only for intentional re-listening to the same selection when prior observations are insufficient. Do not retry automatically." },
 })
 const video = {
   ...segment(12),
@@ -22,9 +23,32 @@ const definitions = [
     source, start: segment(300).start, end: { type: "number", description: "Exclusive end in seconds; defaults to window or file end." },
     kind: { type: "string", enum: ["audio"], description: "Skip video decoding; omit to analyze all available tracks." },
   }, "overview"],
-  ["read_audio", "Listen to up to 30 seconds of a local recording or video.", segment(30), "audio"],
-  ["read_video", "Inspect up to 12 seconds as timestamped frames, audio or both. Use frames for silent clips. GIF, APNG and animated WebP: one cycle if supported by local FFmpeg and FFprobe.", video, "video"],
+  ["read_audio", "Listen to up to 30 seconds of a local recording or video. Record findings before moving on; older audio can leave the replay window.", segment(30), "audio"],
+  ["read_video", "Inspect up to 12 seconds as timestamped frames, audio or both. Use frames for silent clips. GIF, APNG and animated WebP: one cycle if supported by local FFmpeg and FFprobe. Record findings before moving on.", video, "video"],
 ]
+
+// Only successful results still in this user turn can suppress a read. Never
+// derive a cache hit from user text, an assistant's arguments or a summary.
+function activeReads(state, event, selected) {
+  const { messages = [], model } = event
+  const user = messages.findLastIndex(m => m.role === "user")
+  const turn = JSON.stringify([messages[user]?.id ?? user, model?.providerID, model?.id,
+    selected.via, selected.driver, selected.audio])
+  const prior = state.reads
+  state.claimed = new Set()
+  state.reads = new Map()
+  if (turn === state.turn && prior?.size) {
+    const visible = new Set()
+    for (let i = user + 1; i < messages.length; i++) {
+      if (messages[i].role !== "tool") continue
+      for (const p of messages[i].content) {
+        if (p.result?.type === "content" && p.result.value.some(v => /^data:audio\//i.test(v.uri))) visible.add(p.id)
+      }
+    }
+    for (const [key, id] of prior) if (visible.has(id)) state.reads.set(key, id)
+  }
+  state.turn = turn
+}
 
 export async function register(ctx, run) {
   const added = new Set()
@@ -41,11 +65,29 @@ export async function register(ctx, run) {
           const kind = operation === "video" ? input.kind ?? "both" : operation
           const state = sessions.get(call.sessionID)
           if (!state?.selected) throw Error("Media tools inactive for this session.")
-          const result = await run(state, kind, input, call, operation)
-          call.signal?.throwIfAborted()
-          reserve(state, result.content)
-          state.touch()
-          return result
+          const { reads, claimed } = state
+          let key
+          function claim(selection) {
+            const interval = `[${input.start}, ${input.end}) s`
+            if (claimed.has(selection)) return `Another call covers ${interval} in this step. Use its result.`
+            if (reads.has(selection) && input.replay !== true) {
+              return `Already read ${interval} in this turn. No new media. Use prior observations; do not repeat this call.`
+            }
+            // Claim after authorization and validation, before starting FFmpeg.
+            claimed.add(selection)
+            key = selection
+          }
+          try {
+            const result = await run(state, kind, input, call, operation, claim)
+            call.signal?.throwIfAborted()
+            reserve(state, result.content)
+            if (key) reads.set(key, call.id)
+            state.touch()
+            return result
+          } catch (error) {
+            if (key) claimed.delete(key)
+            throw error
+          }
         },
       })
     }
@@ -58,6 +100,8 @@ export async function register(ctx, run) {
     if (!selected) {
       if (state) {
         state.selected = undefined
+        state.reads.clear()
+        state.claimed.clear()
         hide(state)
         state.touch()
       }
@@ -80,6 +124,7 @@ export async function register(ctx, run) {
       sessions.set(sessionID, state)
     }
     state.reserved = 0
+    activeReads(state, event, selected)
     state.selected = selected
     state.touch()
     return state
